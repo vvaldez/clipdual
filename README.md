@@ -1,0 +1,106 @@
+# ClipDual
+
+**Paste images into Windows apps that only understand text.**
+
+Copy an image. ClipDual writes it to disk and puts the file path on the clipboard *alongside* the image, not instead of it. Your terminal's `Ctrl+V` receives the path. Your browser's `Ctrl+V` still receives the picture. One copy, both work.
+
+```
+             ┌─ Bitmap / PNG ──────► browser, Slack, Word    (unchanged)
+clipboard ───┤
+             └─ text: C:\...\clip-a1b2.png ──► terminal, CLI tools
+```
+
+---
+
+## ⚠ Security: read this first
+
+**Every image you copy is written to disk as an unencrypted PNG.**
+
+People screenshot password managers, `.env` files, cloud consoles, private messages. While ClipDual is running, all of it lands in `%LOCALAPPDATA%\clipdual\spool\`.
+
+- Files inherit your user profile's permissions. They are not encrypted, and they cannot be — the entire point is handing a *readable file path* to another program.
+- Files are deleted after 24 hours by default (`-RetentionHours`).
+- `.\ClipDual.ps1 purge` deletes them all immediately.
+- `.\ClipDual.ps1 pause` stops conversion without stopping the watcher.
+- Add apps you never want converted to `%LOCALAPPDATA%\clipdual\exclude.txt`, one process name per line.
+
+If that trade is not acceptable to you, do not install this.
+
+---
+
+## The problem
+
+Some apps read text from the clipboard but never look for an image. Paste a screenshot into one and nothing happens — no error, no hint, just silence.
+
+The case that motivated this: Claude Code on Windows, where `Ctrl+V` and `Alt+V` both fail with
+
+```
+No image found in clipboard. Use alt+v to paste images
+```
+
+even though the image is demonstrably present in `Bitmap` and `PNG` formats. Open upstream since early 2026 — [#68021](https://github.com/anthropics/claude-code/issues/68021), [#57316](https://github.com/anthropics/claude-code/issues/57316), [#26679](https://github.com/anthropics/claude-code/issues/26679), [#22068](https://github.com/anthropics/claude-code/issues/22068), [#9124](https://github.com/anthropics/claude-code/issues/9124), [#32791](https://github.com/anthropics/claude-code/issues/32791).
+
+ClipDual is not specific to it. Anything that accepts a file path but not a clipboard bitmap works the same way: Codex CLI, Aider, Gemini CLI, any REPL, any SSH session.
+
+## Why not just replace the clipboard?
+
+Because then you lose the image. Existing tools save the PNG and *overwrite* the clipboard with the path — so pasting into a browser afterwards gives you a string of text where you wanted a picture.
+
+ClipDual **adds** a text format and keeps every image format intact. Nothing that could use the image before loses it.
+
+## Install
+
+```powershell
+git clone https://github.com/vvaldez/clipdual
+cd clipdual
+.\Install.ps1
+```
+
+That registers a hidden scheduled task so `watch` starts at every logon. Remove it with `.\Install.ps1 -Uninstall`.
+
+Requires Windows PowerShell 5.1, which ships with Windows. Nothing to compile, nothing to download, no dependencies.
+
+> Cloning with `git` avoids the `RemoteSigned` execution-policy block. If you download a ZIP instead, run `Get-ChildItem -Recurse *.ps1 | Unblock-File` first.
+
+## Usage
+
+| Command | Effect |
+|---|---|
+| `.\ClipDual.ps1 watch` | Run resident, converting each clipboard image as it appears |
+| `.\ClipDual.ps1 once` | Convert the current clipboard image, print the path, exit |
+| `.\ClipDual.ps1 status` | Spool location, file count, size, pause state, watcher state |
+| `.\ClipDual.ps1 pause` | Suspend conversion; watcher keeps running |
+| `.\ClipDual.ps1 resume` | Resume conversion |
+| `.\ClipDual.ps1 purge` | Delete every spooled file now |
+
+### Which mode do I want?
+
+Depends entirely on your terminal, because most of them cannot run a program when you press a key.
+
+| Host | Mode | Why |
+|---|---|---|
+| Windows Terminal | `watch` | No action type can run a process — [setup](docs/hosts/windows-terminal.md) |
+| conhost, VS Code, Cursor | `watch` | Same |
+| WezTerm | `once` | Lua can call it on `Ctrl+V` — no background process at all — [setup](docs/hosts/wezterm.md) |
+| Any, with AutoHotkey | `once` | Global hotkey — [setup](docs/hosts/autohotkey.md) |
+
+## How it works
+
+1. Poll `GetClipboardSequenceNumber` (cheap; no clipboard open until something changes).
+2. On change, if the clipboard holds an image and is not already ours, read it.
+3. Hash the PNG bytes. **The hash is the filename** — so the same image copied twice never spools twice, even across process restarts.
+4. Publish a new `DataObject` carrying the image formats *first*, then the path as text, then a private sentinel format marking it as ours.
+
+The sentinel stops ClipDual retriggering on its own write. Content addressing handles the other direction: Snipping Tool, clipboard history and cloud-clipboard sync all re-assert the original image afterwards and wipe the sentinel, which would otherwise produce a duplicate file per re-assertion.
+
+Design decisions and their trade-offs are recorded in [`docs/adr/`](docs/adr/). Vocabulary is in [`CONTEXT.md`](CONTEXT.md).
+
+## Known issues
+
+- **Format preference is not fully tested.** When both an image and text sit on the clipboard, each app picks which it wants. ClipDual registers image formats first so image-preferring apps keep winning, and text-only apps get the path — but Word, Slack and Discord have not been verified. If one of them pastes a path where you wanted a picture, add it to `exclude.txt` and please open an issue.
+- **ClipDual does not get the last word.** Another app can overwrite the clipboard after us. Hash dedupe makes that harmless rather than preventing it.
+- **`once` mode costs ~300–500ms**, almost all of it PowerShell startup. Noticeable as a hitch on a keybinding.
+
+## License
+
+MIT
