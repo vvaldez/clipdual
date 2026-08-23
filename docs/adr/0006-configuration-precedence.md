@@ -22,6 +22,12 @@ invocation names, falling back to the default root. A config that relocates the
 spool therefore still lives at the default root, which is the only place that
 can be found before the setting it holds has been read.
 
+`Install.ps1 -Exclude` writes the names into `exclude.txt` instead of forwarding
+them to the watcher. It has no choice: `powershell.exe -File` cannot carry an
+array, so every spelling of `-Exclude a,b` reaches the script as the single name
+`a,b`, which matches no process. Measured, not assumed. Scalar settings are
+unaffected, since they survive the round trip through the task as strings.
+
 The exclusion list stays in `exclude.txt` rather than moving into `config.json`.
 The two files look alike and change for different reasons: settings are read
 once at startup and are meaningless to change mid-run, while the exclusion list

@@ -24,7 +24,9 @@
     Passed through to the watcher. Omit to use the configured default.
 
 .PARAMETER Exclude
-    Passed through to the watcher. Omit to rely on exclude.txt alone.
+    Process names to add to exclude.txt. Names already listed are left alone,
+    and nothing is ever removed. Not passed to the watcher as an argument --
+    -File cannot carry an array. Omit to leave exclude.txt untouched.
 
 .NOTES
     Only parameters you actually supply are written into the task, so every
@@ -133,7 +135,9 @@ if ($Uninstall) {
         Write-Host "No scheduled task named '$TaskName' found."
     }
 
-    Get-CDWatcher | ForEach-Object {
+    # Scoped to this clone. Unscoped, uninstalling one installation stops a
+    # watcher belonging to another copy of ClipDual entirely.
+    Get-CDWatcher -ScriptPath $scriptPath | ForEach-Object {
         Write-Host "Stopping running watcher (PID $($_.ProcessId))."
         Stop-Process -Id $_.ProcessId -Force
     }
@@ -162,19 +166,26 @@ Assert-SafeScriptLocation
 
 New-Item -ItemType Directory -Path $paths.Spool -Force | Out-Null
 
+# Exclusions go to exclude.txt, never into the task arguments. powershell.exe
+# -File cannot carry an array: every spelling of -Exclude a,b arrives as the
+# single name "a,b", which matches no process. The file is the better home
+# anyway, being re-read on every conversion and editable without a reinstall.
+if ($PSBoundParameters.ContainsKey('Exclude')) {
+    $added = @(Add-CDExcludedProcess -ExcludeFile $paths.ExcludeFile -Names $Exclude)
+    if ($added.Count -gt 0) {
+        Write-Host "Added to $($paths.ExcludeFile): $($added -join ', ')"
+    }
+    else {
+        Write-Host "Already excluded, nothing to add: $($Exclude -join ', ')"
+    }
+}
+
 # Only forward what the user actually typed, so ClipDual.Common.ps1 stays the
 # one home for every default value.
 $arguments = "-STA -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$scriptPath`" watch"
-foreach ($name in @('SpoolDir', 'PollMs', 'RetentionHours', 'ReassertGuardMs', 'Exclude')) {
+foreach ($name in @('SpoolDir', 'PollMs', 'RetentionHours', 'ReassertGuardMs')) {
     if (-not $PSBoundParameters.ContainsKey($name)) { continue }
-
-    $value = $PSBoundParameters[$name]
-    if ($name -eq 'Exclude') {
-        $arguments += ' -Exclude ' + (@($value | ForEach-Object { "`"$_`"" }) -join ',')
-    }
-    else {
-        $arguments += " -$name `"$value`""
-    }
+    $arguments += " -$name `"$($PSBoundParameters[$name])`""
 }
 
 # -STA because clipboard access requires it. -WindowStyle Hidden and the task's

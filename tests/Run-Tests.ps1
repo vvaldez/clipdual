@@ -287,6 +287,37 @@ Assert 'an unresolvable process fails OPEN when no exclusions exist' `
 
 Remove-Item -LiteralPath $Paths.ExcludeFile -Force -ErrorAction SilentlyContinue
 
+# --- adding exclusions ----------------------------------------------------
+#
+# Install.ps1 -Exclude writes here rather than into the scheduled task, because
+# powershell.exe -File cannot carry an array.
+
+Write-Host ''
+Write-Host 'Adding exclusions'
+
+$added = @(Add-CDExcludedProcess -ExcludeFile $Paths.ExcludeFile -Names @('photoshop.exe', 'gimp'))
+Assert 'creates exclude.txt when absent' (Test-Path -LiteralPath $Paths.ExcludeFile)
+Assert 'reports what it added'           ($added.Count -eq 2)                          ($added -join ', ')
+Assert '.exe is stripped on the way in'  ($added -contains 'photoshop')                ($added -join ', ')
+
+$again = @(Add-CDExcludedProcess -ExcludeFile $Paths.ExcludeFile -Names @('gimp', 'krita'))
+Assert 'an existing name is not added twice' ($again.Count -eq 1)      ($again -join ', ')
+Assert 'a new name alongside it is added'    ($again -contains 'krita') ($again -join ', ')
+
+$all = Get-CDExcludedProcess -ExcludeFile $Paths.ExcludeFile
+Assert 'every name survives a round trip' `
+    (($all -contains 'photoshop') -and ($all -contains 'gimp') -and ($all -contains 'krita')) ($all -join ', ')
+Assert 'no duplicate entries' (($all | Sort-Object -Unique).Count -eq $all.Count) ($all -join ', ')
+
+Remove-Item -LiteralPath $Paths.ExcludeFile -Force -ErrorAction SilentlyContinue
+
+# --- watcher discovery ----------------------------------------------------
+
+Write-Host ''
+Write-Host 'Watcher discovery'
+Assert 'an impossible script path matches no watcher' `
+    (@(Get-CDWatcher -ScriptPath 'Z:\nowhere\ClipDual.ps1').Count -eq 0)
+
 # --- re-assertion detection ----------------------------------------------
 
 Write-Host ''

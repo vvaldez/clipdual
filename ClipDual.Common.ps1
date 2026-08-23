@@ -183,9 +183,65 @@ function Get-CDWatcher {
     <#
     .SYNOPSIS
         The running watcher processes, if any.
+    .PARAMETER ScriptPath
+        Restrict to watchers running this particular copy of ClipDual.ps1.
+        Uninstall needs that: without it, removing one installation stops every
+        watcher on the machine, including one belonging to a different clone.
+        Callers asking "is anything converting right now" want the unfiltered
+        answer, because the clipboard is global and any watcher affects it.
     #>
-    return @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue |
+    param([string] $ScriptPath)
+
+    $watchers = @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue |
         Where-Object { $_.CommandLine -like '*ClipDual.ps1*watch*' })
+
+    if ($ScriptPath) {
+        $watchers = @($watchers | Where-Object { $_.CommandLine -like "*$ScriptPath*" })
+    }
+
+    return $watchers
+}
+
+function Add-CDExcludedProcess {
+    <#
+    .SYNOPSIS
+        Add process names to exclude.txt, skipping any already listed.
+    .DESCRIPTION
+        exclude.txt is the one home for exclusions, so an installer taking
+        -Exclude writes here rather than baking the names into a scheduled task
+        argument. It also has to: powershell.exe -File cannot carry an array,
+        so a list reaches the script as one comma-joined string and matches
+        nothing. See ADR-0006.
+
+        Returns the names actually added.
+    #>
+    param(
+        [Parameter(Mandatory)][string] $ExcludeFile,
+        [string[]] $Names = @()
+    )
+
+    $existing = Get-CDExcludedProcess -ExcludeFile $ExcludeFile
+    $added    = @()
+
+    foreach ($name in $Names) {
+        $clean = ($name.Trim() -replace '\.exe$', '')
+        if (-not $clean)               { continue }
+        if ($existing -contains $clean) { continue }
+        if ($added    -contains $clean) { continue }
+        $added += $clean
+    }
+
+    if ($added.Count -gt 0) {
+        if (-not (Test-Path -LiteralPath $ExcludeFile)) {
+            Set-Content -LiteralPath $ExcludeFile -Encoding UTF8 -Value @(
+                '# ClipDual exclusions: one process name per line.',
+                '# Re-read on every conversion, so edits take effect immediately.'
+            )
+        }
+        Add-Content -LiteralPath $ExcludeFile -Encoding UTF8 -Value $added
+    }
+
+    return $added
 }
 
 function Test-CDPaused {

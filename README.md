@@ -91,7 +91,7 @@ Requires Windows PowerShell 5.1, which ships with Windows. Nothing to compile, n
 .\Install.ps1 -RetentionHours 4
 ```
 
-Exclusions live separately, in `exclude.txt`, because that file is re-read on every conversion — edit it and the running watcher picks it up with no restart.
+Exclusions live separately, in `exclude.txt`, because that file is re-read on every conversion — edit it and the running watcher picks it up with no restart. `Install.ps1 -Exclude photoshop,gimp` adds names to it rather than baking them into the task, which also sidesteps the fact that `powershell.exe -File` cannot carry a list.
 
 ### Which mode do I want?
 
