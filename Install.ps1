@@ -46,6 +46,7 @@ param(
     [string]   $SpoolDir,
     [int]      $PollMs,
     [int]      $RetentionHours,
+    [int]      $ReassertGuardMs,
     [string[]] $Exclude
 )
 
@@ -164,7 +165,7 @@ New-Item -ItemType Directory -Path $paths.Spool -Force | Out-Null
 # Only forward what the user actually typed, so ClipDual.Common.ps1 stays the
 # one home for every default value.
 $arguments = "-STA -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$scriptPath`" watch"
-foreach ($name in @('SpoolDir', 'PollMs', 'RetentionHours', 'Exclude')) {
+foreach ($name in @('SpoolDir', 'PollMs', 'RetentionHours', 'ReassertGuardMs', 'Exclude')) {
     if (-not $PSBoundParameters.ContainsKey($name)) { continue }
 
     $value = $PSBoundParameters[$name]

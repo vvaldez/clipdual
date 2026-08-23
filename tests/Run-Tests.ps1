@@ -73,8 +73,17 @@ function New-TestImage {
 }
 
 function Set-TestClipboard {
+    # Through the same retry the product uses. A bare SetImage fails whenever
+    # another process happens to hold the clipboard open, which turns an
+    # unrelated background application into a flaky test run.
     param([System.Drawing.Bitmap] $Bitmap)
-    [System.Windows.Forms.Clipboard]::SetImage($Bitmap)
+    Invoke-CDWithRetry { [System.Windows.Forms.Clipboard]::SetImage($Bitmap) }
+    Start-Sleep -Milliseconds 120
+}
+
+function Set-TestClipboardText {
+    param([string] $Text)
+    Invoke-CDWithRetry { [System.Windows.Forms.Clipboard]::SetText($Text) }
     Start-Sleep -Milliseconds 120
 }
 
@@ -132,14 +141,14 @@ Assert 'filename is a 32-hex content address' `
 Assert 'no temp sidecar left behind' `
     (@(Get-CDSpoolFile -SpoolDir $SpoolDir -IncludeTemp).Count -eq (Get-SpoolCount))
 
-$ido     = [System.Windows.Forms.Clipboard]::GetDataObject()
+$ido     = Invoke-CDWithRetry { [System.Windows.Forms.Clipboard]::GetDataObject() }
 $formats = $ido.GetFormats()
 
 Assert 'image survives conversion'  ($formats -contains 'Bitmap')            ($formats -join ', ')
 Assert 'text format added'          ($formats -contains 'UnicodeText')       ($formats -join ', ')
 Assert 'sentinel present'           ($formats -contains $CD_Sentinel)        ($formats -join ', ')
-Assert 'clipboard text is the path' ([System.Windows.Forms.Clipboard]::GetText() -eq $path)
-Assert 'image still readable'       ($null -ne [System.Windows.Forms.Clipboard]::GetImage())
+Assert 'clipboard text is the path' ((Invoke-CDWithRetry { [System.Windows.Forms.Clipboard]::GetText() }) -eq $path)
+Assert 'image still readable'       ($null -ne (Invoke-CDWithRetry { [System.Windows.Forms.Clipboard]::GetImage() }))
 
 # --- idempotency: the sentinel stops a second conversion -----------------
 
@@ -179,11 +188,10 @@ Assert 'one new file spooled'            ((Get-SpoolCount) -eq $before + 1) "bef
 Write-Host ''
 Write-Host 'Non-image clipboard'
 $before = Get-SpoolCount
-[System.Windows.Forms.Clipboard]::SetText('just some text')
-Start-Sleep -Milliseconds 120
+Set-TestClipboardText 'just some text'
 $textRun = Invoke-ClipDual 'once'
 
-Assert 'text clipboard is untouched' ([System.Windows.Forms.Clipboard]::GetText() -eq 'just some text')
+Assert 'text clipboard is untouched' ((Invoke-CDWithRetry { [System.Windows.Forms.Clipboard]::GetText() }) -eq 'just some text')
 Assert 'nothing spooled for text'    ((Get-SpoolCount) -eq $before) $textRun
 Assert 'no-image exits with the no-image code' ($script:LastExit -eq $CD_ExitNoImage) "exit=$script:LastExit"
 
@@ -226,8 +234,7 @@ Set-Content -LiteralPath $staleTemp -Value 'abandoned' -Encoding UTF8
 $fresh = Join-Path $SpoolDir ('clip-' + ('C' * $CD_HashChars) + '.png')
 Set-Content -LiteralPath $fresh -Value 'fresh' -Encoding UTF8
 
-[System.Windows.Forms.Clipboard]::SetText('sweep please')
-Start-Sleep -Milliseconds 120
+Set-TestClipboardText 'sweep please'
 $null = Invoke-ClipDual 'once'
 
 Assert 'once sweeps a stale spool file'   (-not (Test-Path -LiteralPath $stale))
@@ -279,6 +286,23 @@ Assert 'an unresolvable process fails OPEN when no exclusions exist' `
     (-not (Test-CDExcluded -Name $null -Excluded @()))
 
 Remove-Item -LiteralPath $Paths.ExcludeFile -Force -ErrorAction SilentlyContinue
+
+# --- re-assertion detection ----------------------------------------------
+
+Write-Host ''
+Write-Host 'Re-assertion'
+
+Assert 'a plain image is a re-assertion' `
+    (Test-CDReasserted -Formats @('Bitmap', 'PNG'))
+Assert 'our own payload is not a re-assertion' `
+    (-not (Test-CDReasserted -Formats @('Bitmap', 'PNG', 'UnicodeText', $CD_Sentinel)))
+Assert 'a text-only clipboard is not a re-assertion' `
+    (-not (Test-CDReasserted -Formats @('UnicodeText')))
+Assert 'an empty clipboard is not a re-assertion' `
+    (-not (Test-CDReasserted -Formats $null))
+
+$guardStatus = Invoke-ClipDual 'status' '-ReassertGuardMs' '0'
+Assert 'the guard can be turned off' ($guardStatus -match 'ReassertGuardMs\s*:\s*0') $guardStatus
 
 # --- foreign PNG validation ----------------------------------------------
 

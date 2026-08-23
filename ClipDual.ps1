@@ -31,6 +31,11 @@
 .PARAMETER RetentionHours
     How long a spooled file survives after it was last used.
 
+.PARAMETER ReassertGuardMs
+    How long `watch` keeps watching after publishing, so that an application
+    re-asserting the original image does not leave the Consumer without a path.
+    Zero disables the guard. Ignored by `once`.
+
 .PARAMETER Exclude
     Process names never to convert from, added to whatever exclude.txt lists.
     Applies to `watch` only -- see the note below.
@@ -57,6 +62,7 @@ param(
     [string]   $SpoolDir,
     [int]      $PollMs,
     [int]      $RetentionHours,
+    [int]      $ReassertGuardMs,
     [string[]] $Exclude = @()
 )
 
@@ -93,26 +99,13 @@ $config = Get-CDConfig -Path (Join-Path $configRoot 'config.json')
 $SpoolDir       = Resolve-CDSetting -Name 'SpoolDir'       -Bound $PSBoundParameters -Config $config -Value $SpoolDir
 $PollMs         = Resolve-CDSetting -Name 'PollMs'         -Bound $PSBoundParameters -Config $config -Value $PollMs
 $RetentionHours = Resolve-CDSetting -Name 'RetentionHours' -Bound $PSBoundParameters -Config $config -Value $RetentionHours
+$ReassertGuardMs = Resolve-CDSetting -Name 'ReassertGuardMs' -Bound $PSBoundParameters -Config $config -Value $ReassertGuardMs
 
 $Paths = Get-CDPaths -SpoolDir $SpoolDir
 
 function Assert-Sta {
     if ([System.Threading.Thread]::CurrentThread.GetApartmentState() -ne 'STA') {
         throw "Clipboard access requires STA. Relaunch with: powershell.exe -STA -NoProfile -File ClipDual.ps1 $Verb"
-    }
-}
-
-function Invoke-WithRetry {
-    # The clipboard is a single global resource. Any app may hold it open at the
-    # moment we ask, which surfaces as ExternalException. Retry briefly.
-    param([scriptblock] $Action, [int] $Attempts = 5, [int] $DelayMs = 60)
-
-    for ($i = 1; $i -le $Attempts; $i++) {
-        try { return & $Action }
-        catch [System.Runtime.InteropServices.ExternalException] {
-            if ($i -eq $Attempts) { throw }
-            Start-Sleep -Milliseconds $DelayMs
-        }
     }
 }
 
@@ -235,14 +228,14 @@ function Convert-ClipboardImage {
     # Pure conversion. Pause and exclusion are decided by the caller, so that
     # `once` can report them distinctly and `watch` can sample the foreground
     # before the clipboard is opened.
-    $ido = Invoke-WithRetry { [System.Windows.Forms.Clipboard]::GetDataObject() }
+    $ido = Invoke-CDWithRetry { [System.Windows.Forms.Clipboard]::GetDataObject() }
     if ($null -eq $ido) { return $null }
 
     $formats = $ido.GetFormats()
     if ($formats -contains $CD_Sentinel)  { return $null }  # already ours
     if ($formats -notcontains 'Bitmap')   { return $null }  # not an image
 
-    $image = Invoke-WithRetry { [System.Windows.Forms.Clipboard]::GetImage() }
+    $image = Invoke-CDWithRetry { [System.Windows.Forms.Clipboard]::GetImage() }
     if ($null -eq $image) { return $null }
 
     $bytes = Get-PngBytes -DataObject $ido -Image $image
@@ -273,7 +266,7 @@ function Convert-ClipboardImage {
     $payload.SetData($CD_Sentinel, $true)
 
     # copy=$true so the payload outlives this process.
-    Invoke-WithRetry { [System.Windows.Forms.Clipboard]::SetDataObject($payload, $true) }
+    Invoke-CDWithRetry { [System.Windows.Forms.Clipboard]::SetDataObject($payload, $true) }
 
     return [pscustomobject]@{
         Path   = $path
@@ -283,6 +276,37 @@ function Convert-ClipboardImage {
         Hash   = $hash.Substring(0, 12)
         Reused = $reused
     }
+}
+
+function Invoke-ReassertGuard {
+    # Snipping Tool, clipboard history and cloud clipboard sync all put the
+    # original image back shortly after we publish, wiping the sentinel and
+    # leaving the Consumer with no path to paste. Watch for that for a moment
+    # and publish again.
+    #
+    # Bounded by both a wall clock and a republish count, so an application that
+    # re-asserts unconditionally costs a fixed amount of work instead of an
+    # endless exchange. Republishing is cheap because content addressing
+    # resolves the same bytes to the file already on disk.
+    #
+    # `watch` only. In `once` the process exits into a paste, and a second of
+    # guarding would be a second of visible hitch.
+    if ($ReassertGuardMs -le 0) { return 0 }
+
+    $deadline    = (Get-Date).AddMilliseconds($ReassertGuardMs)
+    $republished = 0
+
+    while ((Get-Date) -lt $deadline -and $republished -lt $CD_ReassertAttempts) {
+        Start-Sleep -Milliseconds $CD_ReassertPollMs
+
+        $ido = Invoke-CDWithRetry { [System.Windows.Forms.Clipboard]::GetDataObject() }
+        if ($null -eq $ido) { continue }
+        if (-not (Test-CDReasserted -Formats $ido.GetFormats())) { continue }
+
+        if (Convert-ClipboardImage) { $republished++ }
+    }
+
+    return $republished
 }
 
 function Remove-StaleSpool {
@@ -296,6 +320,21 @@ function Remove-StaleSpool {
 
 function Start-Watch {
     Assert-Sta
+
+    # Refuse to be a second watcher. The scheduled task sets MultipleInstances
+    # to IgnoreNew, but its restart-on-failure policy will still resurrect the
+    # task when one watcher process dies while another is alive, leaving two.
+    # Two watchers are not merely wasteful: each one's re-assertion guard sees
+    # the other's publish and can answer it.
+    #
+    # Exit zero. A non-zero exit reads as a failure to Task Scheduler and would
+    # trigger exactly the restart policy that caused the duplicate.
+    $others = @(Get-CDWatcher | Where-Object { $_.ProcessId -ne $PID })
+    if ($others.Count -gt 0) {
+        Write-Host "A ClipDual watcher is already running (PID $($others[0].ProcessId)). Nothing to do."
+        return
+    }
+
     Write-Host "ClipDual watching. Spool: $($Paths.Spool)  (Ctrl+C to stop)"
     Remove-StaleSpool
 
@@ -320,6 +359,12 @@ function Start-Watch {
                         $word = if ($r.Reused) { 'reused' } else { 'saved ' }
                         Write-Host ("[{0}] {1} {2}x{3} {4} -> {5}" -f `
                             (Get-Date -Format 'HH:mm:ss'), $word, $r.Width, $r.Height, $r.Hash, $r.Path)
+
+                        $republished = Invoke-ReassertGuard
+                        if ($republished -gt 0) {
+                            Write-Host ("[{0}] republished after {1} re-assertion(s)" -f `
+                                (Get-Date -Format 'HH:mm:ss'), $republished)
+                        }
                     }
                 }
             }
@@ -336,13 +381,14 @@ function Show-Status {
     $totalKb = if ($files.Count -gt 0) { [math]::Round(($files | Measure-Object Length -Sum).Sum / 1KB, 1) } else { 0 }
 
     [pscustomobject]@{
-        Spool          = $Paths.Spool
-        Files          = $files.Count
-        SizeKB         = $totalKb
-        RetentionHours = $RetentionHours
-        Paused         = (Test-CDPaused -Marker $Paths.PausedMarker)
-        WatcherRunning = (@(Get-CDWatcher).Count -gt 0)
-        Excluded       = (Get-CDExcludedProcess -Extra $Exclude -ExcludeFile $Paths.ExcludeFile) -join ', '
+        Spool           = $Paths.Spool
+        Files           = $files.Count
+        SizeKB          = $totalKb
+        RetentionHours  = $RetentionHours
+        ReassertGuardMs = $ReassertGuardMs
+        Paused          = (Test-CDPaused -Marker $Paths.PausedMarker)
+        WatcherRunning  = (@(Get-CDWatcher).Count -gt 0)
+        Excluded        = (Get-CDExcludedProcess -Extra $Exclude -ExcludeFile $Paths.ExcludeFile) -join ', '
     }
 }
 

@@ -43,13 +43,46 @@ $CD_MaxImageBytes = 256MB
 $CD_ExitNoImage = 1
 $CD_ExitPaused  = 2
 
+# After publishing, `watch` briefly watches for a re-assertion wiping the
+# sentinel and publishes again. Bounded hard in both directions -- a wall clock
+# and a republish count -- so a clipboard manager that always re-asserts costs a
+# fixed amount of work rather than an unbounded fight. See ADR-0004.
+$CD_ReassertAttempts = 3
+$CD_ReassertPollMs   = 100
+
 # The one home for every default. ClipDual.ps1 declares its parameters without
 # defaults and resolves them through Resolve-CDSetting, so these values are
 # never written twice. See ADR-0006.
 $CD_Defaults = @{
-    SpoolDir       = (Join-Path $env:LOCALAPPDATA 'clipdual\spool')
-    PollMs         = 300
-    RetentionHours = 24
+    SpoolDir         = (Join-Path $env:LOCALAPPDATA 'clipdual\spool')
+    PollMs           = 300
+    RetentionHours   = 24
+    ReassertGuardMs  = 1000
+}
+
+function Invoke-CDWithRetry {
+    <#
+    .SYNOPSIS
+        Run a clipboard operation, retrying while another process holds it open.
+    .DESCRIPTION
+        The clipboard is a single global resource. Any application may have it
+        open at the moment we ask, which surfaces as ExternalException. Every
+        clipboard touch goes through here, the test harness included -- a bare
+        SetImage in a test fails for exactly the same reason a bare read does.
+    #>
+    param(
+        [Parameter(Mandatory)][scriptblock] $Action,
+        [int] $Attempts = 5,
+        [int] $DelayMs  = 60
+    )
+
+    for ($i = 1; $i -le $Attempts; $i++) {
+        try { return & $Action }
+        catch [System.Runtime.InteropServices.ExternalException] {
+            if ($i -eq $Attempts) { throw }
+            Start-Sleep -Milliseconds $DelayMs
+        }
+    }
 }
 
 function Get-CDPaths {
@@ -221,6 +254,23 @@ function Test-CDExcluded {
     if (-not $Excluded) { return $false }
     if (-not $Name)     { return $true }
     return ($Excluded -contains $Name)
+}
+
+function Test-CDReasserted {
+    <#
+    .SYNOPSIS
+        Does this clipboard hold an image that is no longer ours?
+    .DESCRIPTION
+        True means something replaced our payload with a plain image after we
+        published: the sentinel is gone but an image is present. Content
+        addressing makes republishing cheap, since the same bytes resolve to the
+        spool file already on disk.
+    #>
+    param([string[]] $Formats)
+
+    if ($null -eq $Formats)             { return $false }
+    if ($Formats -contains $CD_Sentinel) { return $false }
+    return ($Formats -contains 'Bitmap')
 }
 
 function Test-CDPngSignature {

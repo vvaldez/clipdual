@@ -79,10 +79,10 @@ Requires Windows PowerShell 5.1, which ships with Windows. Nothing to compile, n
 
 ### Configuration
 
-`SpoolDir`, `PollMs` and `RetentionHours` resolve in this order: an explicit parameter, then `%LOCALAPPDATA%\clipdual\config.json`, then the built-in default ([ADR-0006](docs/adr/0006-configuration-precedence.md)).
+`SpoolDir`, `PollMs`, `RetentionHours` and `ReassertGuardMs` resolve in this order: an explicit parameter, then `%LOCALAPPDATA%\clipdual\config.json`, then the built-in default ([ADR-0006](docs/adr/0006-configuration-precedence.md)).
 
 ```json
-{ "RetentionHours": 4, "PollMs": 250 }
+{ "RetentionHours": 4, "PollMs": 250, "ReassertGuardMs": 1000 }
 ```
 
 `Install.ps1` accepts the same settings and bakes only what you pass into the scheduled task:
@@ -117,8 +117,9 @@ Design decisions and their trade-offs are recorded in [`docs/adr/`](docs/adr/). 
 
 ## Known issues
 
-- **Format preference is not fully tested.** When both an image and text sit on the clipboard, each app picks which it wants. ClipDual registers image formats first so image-preferring apps keep winning, and text-only apps get the path — but Word, Slack and Discord have not been verified. If one of them pastes a path where you wanted a picture, add it to `exclude.txt` and please open an issue.
-- **ClipDual does not get the last word.** Another app can overwrite the clipboard after us. Hash dedupe makes that harmless rather than preventing it.
+- **Format preference is verified at the clipboard, not in every app.** Measured on a published payload, Windows enumerates the formats in this order: `CF_BITMAP`, `CF_UNICODETEXT`, `CF_TEXT`, `CF_DIB`, `CF_DIBV5`. An application that walks the clipboard and takes the first format it understands therefore receives the **image**; one that explicitly asks for text first receives the **path**. `GetPriorityClipboardFormat` confirms it answers purely in the caller's stated preference order, so the choice belongs to the receiving application and nothing ClipDual publishes can override it — this is the trade recorded in [ADR-0001](docs/adr/0001-add-a-format-never-replace-the-image.md). What remains untested is which of those two behaviours Word, Slack and Discord actually implement. If one of them pastes a path where you wanted a picture, add it to `exclude.txt` and please open an issue.
+- **No `CF_HDROP` is published.** Applications that accept images only as dropped *files*, rather than as clipboard bitmaps or as text, will not see anything to attach.
+- **ClipDual does not get the last word by right.** Any application can overwrite the clipboard after us, and Windows offers no way to prevent it. In `watch`, a bounded guard answers the common case: after publishing, ClipDual keeps watching for a second and republishes if it finds a plain image where its payload was, which covers Snipping Tool, clipboard history and cloud clipboard sync. It is capped at three republishes so it can never become a fight, and `once` skips it entirely rather than adding a second of hitch to a keypress. Set `ReassertGuardMs` to `0` to turn it off.
 - **`once` mode pays PowerShell's interpreter startup** on every keypress, which is noticeable as a hitch. The measurement and the trade are in [ADR-0003](docs/adr/0003-powershell-over-a-compiled-binary.md).
 - **Exclusion is best-effort in `watch`.** The foreground window is sampled as soon as a clipboard change is seen, but that is up to one poll interval after the copy. An unresolvable process is treated as excluded rather than allowed.
 
