@@ -129,7 +129,14 @@ Design decisions and their trade-offs are recorded in [`docs/adr/`](docs/adr/). 
 powershell.exe -STA -NoProfile -File tests\Run-Tests.ps1
 ```
 
-The suite drives a real clipboard, so it overwrites whatever you had copied. It runs against an isolated spool under `%TEMP%`, and every other path derives from the spool, so your real pause marker, exclusions and config are untouched. Pause a running watcher first — two processes racing for the same clipboard will fight.
+```powershell
+powershell.exe -NoProfile -File tests\Run-Tests.ps1 -PureOnly   # no clipboard needed
+powershell.exe -NoProfile -File tests\Test-Standards.ps1        # BOM, parse, 5.1 constructs
+```
+
+The suite drives a real clipboard, so it overwrites whatever you had copied. It runs against an isolated spool under `%TEMP%`, and every other path derives from the spool, so your real pause marker, exclusions and config are untouched. It refuses to run while an unpaused watcher is live, since two processes racing for the same clipboard will fight.
+
+CI runs the standards checks and the clipboard-free half on every push; the clipboard half needs a desktop session and is yours to run. Conventions, and the PowerShell 5.1 traps behind them, are in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 

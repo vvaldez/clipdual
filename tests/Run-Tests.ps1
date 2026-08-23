@@ -19,7 +19,11 @@
 #>
 [CmdletBinding()]
 param(
-    [string] $SpoolDir = (Join-Path $env:TEMP 'clipdual-tests\spool')
+    [string] $SpoolDir = (Join-Path $env:TEMP 'clipdual-tests\spool'),
+
+    # Skip everything that touches the real clipboard, leaving the checks that
+    # need no desktop session. This is what CI runs.
+    [switch] $PureOnly
 )
 
 Set-StrictMode -Version Latest
@@ -28,7 +32,7 @@ $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 
-if ([System.Threading.Thread]::CurrentThread.GetApartmentState() -ne 'STA') {
+if (-not $PureOnly -and [System.Threading.Thread]::CurrentThread.GetApartmentState() -ne 'STA') {
     throw 'Run with: powershell.exe -STA -NoProfile -File tests\Run-Tests.ps1'
 }
 
@@ -126,7 +130,13 @@ Remove-TestState
 # A live watcher converts the test image into its own spool before the harness
 # can, leaving the sentinel behind so `once` correctly reports nothing to do --
 # which surfaces as a pile of unrelated failures. Refuse to run instead.
-$live = @(Get-CDWatcher | Where-Object { $_.ProcessId -ne $PID })
+# Assigned in two steps: `$x = if (...) { @() }` unrolls the empty array to
+# $null, and StrictMode then throws on .Count.
+$live = @()
+if (-not $PureOnly) {
+    $live = @(Get-CDWatcher | Where-Object { $_.ProcessId -ne $PID })
+}
+
 if ($live.Count -gt 0) {
     # Pausing only helps for watchers running THIS copy, whose pause marker we
     # can find. A watcher from another clone has its own spool and its own
@@ -161,8 +171,15 @@ assertion below fails for the wrong reason. Pause it first:
 }
 
 Write-Host ''
-Write-Host "ClipDual tests   spool: $SpoolDir"
+Write-Host ("ClipDual tests{0}   spool: {1}" -f $(if ($PureOnly) { '  [pure only]' } else { '' }), $SpoolDir)
 Write-Host ''
+
+# =========================================================================
+# Clipboard-dependent groups. These drive a real clipboard, so they need an
+# STA thread and a desktop session, which is why CI skips them.
+# =========================================================================
+
+if (-not $PureOnly) {
 
 # --- conversion produces a dual-format payload ---------------------------
 
@@ -277,6 +294,16 @@ $null = Invoke-ClipDual 'once'
 Assert 'once sweeps a stale spool file'   (-not (Test-Path -LiteralPath $stale))
 Assert 'once sweeps an abandoned temp'    (-not (Test-Path -LiteralPath $staleTemp))
 Assert 'once leaves a fresh file alone'   (Test-Path -LiteralPath $fresh)
+
+$img.Dispose()
+$img2.Dispose()
+
+}   # end of the clipboard-dependent groups
+
+# =========================================================================
+# Pure groups. No clipboard is opened below this line. The subprocess calls
+# that remain use `status` and `purge`, neither of which touches it.
+# =========================================================================
 
 # --- configuration precedence --------------------------------------------
 
@@ -405,8 +432,6 @@ Assert 'purge takes temp sidecars too' `
 
 # --- report --------------------------------------------------------------
 
-$img.Dispose()
-$img2.Dispose()
 Remove-TestState
 
 Write-Host ''

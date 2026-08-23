@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  checks:
+    runs-on: windows-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # `shell: powershell` is Windows PowerShell 5.1, which is the version
+      # ClipDual targets. Do not change it to `pwsh`: PowerShell 7 does not
+      # reproduce the 5.1 behaviours these checks exist to catch, and it is
+      # not STA by default.
+      - name: Standards
+        shell: powershell
+        run: powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests\Test-Standards.ps1
+
+      - name: Tests
+        shell: powershell
+        run: powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests\Run-Tests.ps1 -PureOnly
+
+      # The clipboard half of the suite is deliberately not run here. It drives
+      # the real Windows clipboard from an STA thread, which a headless runner
+      # cannot provide reliably, and a flaky clipboard would produce failures
+      # that say nothing about the change under test. Run it locally:
+      #
+      #     .\ClipDual.ps1 pause
+      #     powershell.exe -STA -NoProfile -File tests\Run-Tests.ps1
+      #     .\ClipDual.ps1 resume
+      #
+      # See CONTRIBUTING.md.
+      - name: Note what was skipped
+        shell: powershell
+        run: Write-Host 'Clipboard-dependent tests were skipped. Run the full suite locally before merging.'
