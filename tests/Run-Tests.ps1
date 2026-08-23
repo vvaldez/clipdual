@@ -123,6 +123,43 @@ function Remove-TestState {
 New-Item -ItemType Directory -Path $SpoolDir -Force | Out-Null
 Remove-TestState
 
+# A live watcher converts the test image into its own spool before the harness
+# can, leaving the sentinel behind so `once` correctly reports nothing to do --
+# which surfaces as a pile of unrelated failures. Refuse to run instead.
+$live = @(Get-CDWatcher | Where-Object { $_.ProcessId -ne $PID })
+if ($live.Count -gt 0) {
+    # Pausing only helps for watchers running THIS copy, whose pause marker we
+    # can find. A watcher from another clone has its own spool and its own
+    # marker, so its state is unknowable from here and it must be stopped.
+    $ours    = @(Get-CDWatcher -ScriptPath $ClipDual)
+    $foreign = @($live | Where-Object { $ours.ProcessId -notcontains $_.ProcessId })
+    $paused  = Test-CDPaused -Marker (Get-CDPaths -SpoolDir $CD_Defaults.SpoolDir).PausedMarker
+
+    if ($foreign.Count -gt 0) {
+        throw @"
+A ClipDual watcher from a different copy is running (PID $($foreign[0].ProcessId)):
+
+    $($foreign[0].CommandLine)
+
+It converts the clipboard before these tests can, and its pause state cannot be
+read from here. Stop it, then run the tests again.
+"@
+    }
+
+    if (-not $paused) {
+        throw @"
+A ClipDual watcher is running (PID $($live[0].ProcessId)) and is not paused.
+
+It converts the clipboard before these tests can, and every conversion
+assertion below fails for the wrong reason. Pause it first:
+
+    .\ClipDual.ps1 pause
+    powershell.exe -STA -NoProfile -File tests\Run-Tests.ps1
+    .\ClipDual.ps1 resume
+"@
+    }
+}
+
 Write-Host ''
 Write-Host "ClipDual tests   spool: $SpoolDir"
 Write-Host ''
@@ -278,6 +315,10 @@ Assert 'whitespace is trimmed'          ($excluded -contains 'mspaint')   ($excl
 Assert 'comments and blanks are ignored' ($excluded.Count -eq 3)          ($excluded -join ', ')
 Assert '-Exclude is merged in'          ($excluded -contains 'slack')     ($excluded -join ', ')
 
+$commaLine = Get-CDExcludedProcess -Extra @('teams.exe,outlook') -ExcludeFile $Paths.ExcludeFile
+Assert 'a comma-joined -Exclude value is split on read' `
+    (($commaLine -contains 'teams') -and ($commaLine -contains 'outlook')) ($commaLine -join ', ')
+
 Assert 'an excluded process is excluded'     (Test-CDExcluded -Name 'photoshop' -Excluded $excluded)
 Assert 'an unlisted process is not excluded' (-not (Test-CDExcluded -Name 'chrome' -Excluded $excluded))
 Assert 'an unresolvable process fails CLOSED when exclusions exist' `
@@ -299,6 +340,11 @@ $added = @(Add-CDExcludedProcess -ExcludeFile $Paths.ExcludeFile -Names @('photo
 Assert 'creates exclude.txt when absent' (Test-Path -LiteralPath $Paths.ExcludeFile)
 Assert 'reports what it added'           ($added.Count -eq 2)                          ($added -join ', ')
 Assert '.exe is stripped on the way in'  ($added -contains 'photoshop')                ($added -join ', ')
+
+$commaJoined = @(Add-CDExcludedProcess -ExcludeFile $Paths.ExcludeFile -Names @('slack.exe,discord'))
+Assert 'a comma-joined string splits into separate names' `
+    (($commaJoined.Count -eq 2) -and ($commaJoined -contains 'slack') -and ($commaJoined -contains 'discord')) `
+    ($commaJoined -join ', ')
 
 $again = @(Add-CDExcludedProcess -ExcludeFile $Paths.ExcludeFile -Names @('gimp', 'krita'))
 Assert 'an existing name is not added twice' ($again.Count -eq 1)      ($again -join ', ')

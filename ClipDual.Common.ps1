@@ -223,9 +223,7 @@ function Add-CDExcludedProcess {
     $existing = Get-CDExcludedProcess -ExcludeFile $ExcludeFile
     $added    = @()
 
-    foreach ($name in $Names) {
-        $clean = ($name.Trim() -replace '\.exe$', '')
-        if (-not $clean)               { continue }
+    foreach ($clean in (ConvertTo-CDProcessName -Raw $Names)) {
         if ($existing -contains $clean) { continue }
         if ($added    -contains $clean) { continue }
         $added += $clean
@@ -267,29 +265,57 @@ function Set-CDPaused {
     }
 }
 
+function ConvertTo-CDProcessName {
+    <#
+    .SYNOPSIS
+        Normalise raw exclusion entries into bare process names.
+    .DESCRIPTION
+        One normaliser for both directions, so a name read from exclude.txt and
+        a name handed to -Exclude are cleaned identically.
+
+        Drops blanks and # comment lines, trims, and strips a trailing .exe so
+        both spellings work. Splits on commas as well: powershell.exe -File
+        cannot carry an array, so a scripted caller's "a,b" arrives as one
+        string, and without this it would be stored as a single process named
+        "a,b" that can never match.
+    #>
+    param([string[]] $Raw = @())
+
+    $names = @()
+
+    foreach ($entry in $Raw) {
+        if ([string]::IsNullOrWhiteSpace($entry)) { continue }
+        if ($entry.Trim().StartsWith('#'))        { continue }
+
+        foreach ($part in ($entry -split ',')) {
+            $clean = $part.Trim() -replace '\.exe$', ''
+            if ($clean) { $names += $clean }
+        }
+    }
+
+    return @($names)
+}
+
 function Get-CDExcludedProcess {
     <#
     .SYNOPSIS
         Process names never to convert from, from -Exclude and exclude.txt.
     .DESCRIPTION
         The file is read on every call so an edit takes effect with no watcher
-        restart. Blank lines and # comments are ignored; a trailing .exe is
-        stripped so both spellings work.
+        restart.
     #>
     param(
         [string[]] $Extra = @(),
         [string]   $ExcludeFile
     )
 
-    $names = @($Extra)
+    $raw = @($Extra)
 
     if ($ExcludeFile -and (Test-Path -LiteralPath $ExcludeFile)) {
-        $names += Get-Content -LiteralPath $ExcludeFile -Encoding UTF8 |
-            ForEach-Object { $_.Trim() } |
-            Where-Object { $_ -and -not $_.StartsWith('#') }
+        $raw += Get-Content -LiteralPath $ExcludeFile -Encoding UTF8
     }
 
-    return @($names | ForEach-Object { $_ -replace '\.exe$', '' })
+    return ConvertTo-CDProcessName -Raw $raw
 }
 
 function Test-CDExcluded {
