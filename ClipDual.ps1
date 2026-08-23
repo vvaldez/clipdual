@@ -21,16 +21,30 @@
     resume  Resume conversion.
     status  Report spool location, file count, size and pause state.
 
-.EXAMPLE
-    .\ClipDual.ps1 watch
-    Run the watcher in the foreground. Install.ps1 runs this hidden at logon.
+.PARAMETER SpoolDir
+    Where converted PNGs are written. Its parent directory holds the pause
+    marker, exclude.txt and config.json.
 
-.EXAMPLE
-    .\ClipDual.ps1 once
-    One-shot conversion, for hosts that can run a process on a keypress
-    (WezTerm, AutoHotkey). See docs/hosts/.
+.PARAMETER PollMs
+    How often `watch` checks the clipboard sequence number.
+
+.PARAMETER RetentionHours
+    How long a spooled file survives after it was last used.
+
+.PARAMETER Exclude
+    Process names never to convert from, added to whatever exclude.txt lists.
+    Applies to `watch` only -- see the note below.
 
 .NOTES
+    Defaults for SpoolDir, PollMs and RetentionHours live in
+    ClipDual.Common.ps1, and are overridden by config.json, which is in turn
+    overridden by an explicit parameter. See ADR-0006.
+
+    Exclusions apply to `watch` only. In `once` the conversion runs on your
+    paste keypress, so the foreground window is the terminal rather than the
+    application you copied from, and there is nothing meaningful to exclude.
+    See ADR-0002.
+
     Requires STA. powershell.exe is STA by default; pwsh is not. Launch with:
         powershell.exe -STA -NoProfile -File ClipDual.ps1 watch
 #>
@@ -40,14 +54,16 @@ param(
     [ValidateSet('watch', 'once', 'purge', 'pause', 'resume', 'status')]
     [string] $Verb = 'status',
 
-    [string]   $SpoolDir       = (Join-Path $env:LOCALAPPDATA 'clipdual\spool'),
-    [int]      $PollMs         = 300,
-    [int]      $RetentionHours = 24,
-    [string[]] $Exclude        = @()
+    [string]   $SpoolDir,
+    [int]      $PollMs,
+    [int]      $RetentionHours,
+    [string[]] $Exclude = @()
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+
+. (Join-Path $PSScriptRoot 'ClipDual.Common.ps1')
 
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
@@ -63,19 +79,22 @@ Add-Type -Namespace ClipDual -Name Native -MemberDefinition @'
     public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
 '@
 
-$RootDir      = Split-Path -Parent $SpoolDir
-$PausedMarker = Join-Path $RootDir 'paused'
-$ExcludeFile  = Join-Path $RootDir 'exclude.txt'
+# config.json lives beside the spool. Resolving SpoolDir needs the config and
+# locating the config needs a spool, so the file is looked for under whichever
+# root the user named explicitly, falling back to the default root. A config
+# that relocates the spool therefore still lives at the default root itself.
+$configRoot = if ($PSBoundParameters.ContainsKey('SpoolDir')) {
+    Split-Path -Parent $SpoolDir
+} else {
+    Split-Path -Parent $CD_Defaults.SpoolDir
+}
+$config = Get-CDConfig -Path (Join-Path $configRoot 'config.json')
 
-# Custom clipboard format used as a sentinel. Its presence means we already
-# converted this payload, so we must not convert it again -- otherwise our own
-# SetDataObject call retriggers the watcher forever.
-#
-# The sentinel only defends against our own writes. Snipping Tool, clipboard
-# history and cloud-clipboard sync all re-assert the original image afterwards,
-# which wipes it. Content-addressed filenames are what stop those re-assertions
-# from each producing a redundant spool file.
-$SENTINEL = 'ClipDual.Processed'
+$SpoolDir       = Resolve-CDSetting -Name 'SpoolDir'       -Bound $PSBoundParameters -Config $config -Value $SpoolDir
+$PollMs         = Resolve-CDSetting -Name 'PollMs'         -Bound $PSBoundParameters -Config $config -Value $PollMs
+$RetentionHours = Resolve-CDSetting -Name 'RetentionHours' -Bound $PSBoundParameters -Config $config -Value $RetentionHours
+
+$Paths = Get-CDPaths -SpoolDir $SpoolDir
 
 function Assert-Sta {
     if ([System.Threading.Thread]::CurrentThread.GetApartmentState() -ne 'STA') {
@@ -97,59 +116,92 @@ function Invoke-WithRetry {
     }
 }
 
-function Get-ExcludedProcess {
-    # Read on every conversion so edits to exclude.txt take effect live, with no
-    # watcher restart.
-    $names = @($Exclude)
-    if (Test-Path $ExcludeFile) {
-        $names += Get-Content $ExcludeFile -Encoding UTF8 |
-            ForEach-Object { $_.Trim() } |
-            Where-Object { $_ -and -not $_.StartsWith('#') }
-    }
-    return @($names | ForEach-Object { $_ -replace '\.exe$', '' })
-}
-
-function Test-Excluded {
-    # Gating OUT on the foreground window works even though gating IN does not.
-    # When you copy an image from Photoshop, Photoshop IS the foreground window.
-    # When you snip with Win+Shift+S, the snip overlay is foreground and your
-    # terminal is not -- which is why inclusion-by-foreground is unworkable.
-    # See docs/adr/0002-no-foreground-gating.md.
-    $excluded = Get-ExcludedProcess
-    if (-not $excluded) { return $false }
-
+function Get-ForegroundProcessName {
+    # The one part of exclusion that cannot be tested: it reads live machine
+    # state. Kept deliberately thin, with the decision it feeds -- Test-CDExcluded
+    # -- pure and covered by the suite.
+    #
+    # Returns $null when the window has no resolvable process, which
+    # Test-CDExcluded treats as excluded rather than allowed.
     try {
         $handle = [ClipDual.Native]::GetForegroundWindow()
         $procId = 0
         [void][ClipDual.Native]::GetWindowThreadProcessId($handle, [ref] $procId)
-        if ($procId -eq 0) { return $false }
-        $name = (Get-Process -Id $procId -ErrorAction Stop).ProcessName
-        return ($excluded -contains $name)
+        if ($procId -eq 0) { return $null }
+        return (Get-Process -Id $procId -ErrorAction Stop).ProcessName
     }
-    catch { return $false }
+    catch { return $null }
+}
+
+function Test-ExcludedSource {
+    # Gating OUT on the foreground window works even though gating IN does not.
+    # When you copy an image from Photoshop, Photoshop IS the foreground window.
+    # When you snip with Win+Shift+S, the snip overlay is foreground and your
+    # terminal is not -- which is why inclusion-by-foreground is unworkable.
+    #
+    # Called before the clipboard is opened, so the sample is as close to the
+    # copy as polling allows. See docs/adr/0002-no-foreground-gating.md.
+    $excluded = Get-CDExcludedProcess -Extra $Exclude -ExcludeFile $Paths.ExcludeFile
+    if (-not $excluded) { return $false }
+
+    $name = Get-ForegroundProcessName
+    if (-not $name) {
+        Write-Warning 'Foreground process could not be resolved; skipping conversion because exclusions are configured.'
+        return $true
+    }
+
+    return (Test-CDExcluded -Name $name -Excluded $excluded)
 }
 
 function Get-PngBytes {
     # Prefer the source's own PNG stream: it round-trips alpha, which
     # System.Drawing.Bitmap flattens. Fall back to re-encoding the bitmap.
+    #
+    # That stream comes from another application, so it is checked before its
+    # bytes are hashed or written: read in full (Stream.Read may short-read and
+    # would leave a zero-padded tail hashed under a corrupt content address),
+    # capped, and required to actually begin with a PNG signature.
     param($DataObject, [System.Drawing.Image] $Image)
 
     if ($DataObject.GetFormats() -contains 'PNG') {
         try {
             $stream = $DataObject.GetData('PNG')
             if ($stream -is [System.IO.Stream]) {
-                $buffer = New-Object byte[] $stream.Length
-                $stream.Position = 0
-                [void]$stream.Read($buffer, 0, $buffer.Length)
-                return $buffer
+                if ($stream.CanSeek) {
+                    if ($stream.Length -gt $CD_MaxImageBytes) {
+                        Write-Warning "Clipboard PNG exceeds $($CD_MaxImageBytes / 1MB) MB; re-encoding from the bitmap instead."
+                        throw 'oversize'
+                    }
+                    $stream.Position = 0
+                }
+
+                $ms = New-Object System.IO.MemoryStream
+                try {
+                    $stream.CopyTo($ms)
+                    $bytes = $ms.ToArray()
+                }
+                finally { $ms.Dispose() }
+
+                if ($bytes.Length -gt $CD_MaxImageBytes) {
+                    Write-Warning "Clipboard PNG exceeds $($CD_MaxImageBytes / 1MB) MB; re-encoding from the bitmap instead."
+                }
+                elseif (-not (Test-CDPngSignature -Bytes $bytes)) {
+                    Write-Warning 'Clipboard PNG format did not contain a PNG; re-encoding from the bitmap instead.'
+                }
+                else {
+                    return $bytes
+                }
             }
         }
         catch { }
     }
 
     $ms = New-Object System.IO.MemoryStream
-    $Image.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png)
-    return $ms.ToArray()
+    try {
+        $Image.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png)
+        return $ms.ToArray()
+    }
+    finally { $ms.Dispose() }
 }
 
 function Get-Sha256 {
@@ -159,16 +211,36 @@ function Get-Sha256 {
     finally { $sha.Dispose() }
 }
 
-function Convert-ClipboardImage {
-    if (Test-Path $PausedMarker) { return $null }
+function Save-SpoolFile {
+    # Write to a per-process temp sidecar and move it into place. A kill
+    # mid-write then leaves a .tmp the sweep collects, rather than a truncated
+    # PNG sitting under a valid content address, which Test-Path would treat as
+    # a cache hit forever.
+    param([Parameter(Mandatory)][string] $Path, [Parameter(Mandatory)][byte[]] $Bytes)
 
+    $temp = "$Path.$PID.tmp"
+    [System.IO.File]::WriteAllBytes($temp, $Bytes)
+
+    try {
+        [System.IO.File]::Move($temp, $Path)
+    }
+    catch [System.IO.IOException] {
+        # Another ClipDual wrote the identical content first. Same bytes by
+        # construction, so its file is as good as ours.
+        Remove-Item -LiteralPath $temp -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Convert-ClipboardImage {
+    # Pure conversion. Pause and exclusion are decided by the caller, so that
+    # `once` can report them distinctly and `watch` can sample the foreground
+    # before the clipboard is opened.
     $ido = Invoke-WithRetry { [System.Windows.Forms.Clipboard]::GetDataObject() }
     if ($null -eq $ido) { return $null }
 
     $formats = $ido.GetFormats()
-    if ($formats -contains $SENTINEL)   { return $null }  # already ours
-    if ($formats -notcontains 'Bitmap') { return $null }  # not an image
-    if (Test-Excluded)                  { return $null }  # excluded source app
+    if ($formats -contains $CD_Sentinel)  { return $null }  # already ours
+    if ($formats -notcontains 'Bitmap')   { return $null }  # not an image
 
     $image = Invoke-WithRetry { [System.Windows.Forms.Clipboard]::GetImage() }
     if ($null -eq $image) { return $null }
@@ -179,15 +251,15 @@ function Convert-ClipboardImage {
     # Content-addressed: the hash IS the filename. Dedupe therefore survives a
     # process restart and works in `once` mode, where no in-memory state exists.
     # Another app re-asserting the same image then costs nothing.
-    $path   = Join-Path $SpoolDir ('clip-' + $hash.Substring(0, 16) + '.png')
-    $reused = Test-Path $path
+    $path   = Join-Path $Paths.Spool ('clip-' + $hash.Substring(0, $CD_HashChars) + '.png')
+    $reused = Test-Path -LiteralPath $path
 
     if ($reused) {
         # Keep it clear of the retention sweep while it is still in use.
-        (Get-Item $path).LastWriteTime = Get-Date
+        (Get-Item -LiteralPath $path).LastWriteTime = Get-Date
     }
     else {
-        [System.IO.File]::WriteAllBytes($path, $bytes)
+        Save-SpoolFile -Path $path -Bytes $bytes
     }
 
     # Registration order matters: image formats first, so apps that prefer the
@@ -198,7 +270,7 @@ function Convert-ClipboardImage {
         try { $payload.SetData('PNG', $ido.GetData('PNG')) } catch { }
     }
     $payload.SetText($path)
-    $payload.SetData($SENTINEL, $true)
+    $payload.SetData($CD_Sentinel, $true)
 
     # copy=$true so the payload outlives this process.
     Invoke-WithRetry { [System.Windows.Forms.Clipboard]::SetDataObject($payload, $true) }
@@ -214,15 +286,17 @@ function Convert-ClipboardImage {
 }
 
 function Remove-StaleSpool {
+    # Sweeps temp sidecars on the same cutoff: one left behind by a killed
+    # write is dead weight no future conversion will ever claim.
     $cutoff = (Get-Date).AddHours(-$RetentionHours)
-    Get-ChildItem -Path $SpoolDir -Filter 'clip-*.png' -File -ErrorAction SilentlyContinue |
+    Get-CDSpoolFile -SpoolDir $Paths.Spool -IncludeTemp |
         Where-Object { $_.LastWriteTime -lt $cutoff } |
         Remove-Item -Force -ErrorAction SilentlyContinue
 }
 
 function Start-Watch {
     Assert-Sta
-    Write-Host "ClipDual watching. Spool: $SpoolDir  (Ctrl+C to stop)"
+    Write-Host "ClipDual watching. Spool: $($Paths.Spool)  (Ctrl+C to stop)"
     Remove-StaleSpool
 
     $lastSeq = [ClipDual.Native]::GetClipboardSequenceNumber()
@@ -231,19 +305,25 @@ function Start-Watch {
     while ($true) {
         $seq = [ClipDual.Native]::GetClipboardSequenceNumber()
         if ($seq -ne $lastSeq) {
+            # Claim this event before doing any work. Our own SetDataObject
+            # bumps the sequence number again; the next iteration picks that up,
+            # opens the clipboard and finds the sentinel, which is the one
+            # mechanism that decides "already ours". Adopting the post-conversion
+            # number here instead would silently discard any third-party
+            # clipboard write that landed while we were converting.
+            $lastSeq = $seq
+
             try {
-                $r = Convert-ClipboardImage
-                if ($r) {
-                    $word = if ($r.Reused) { 'reused' } else { 'saved ' }
-                    Write-Host ("[{0}] {1} {2}x{3} {4} -> {5}" -f `
-                        (Get-Date -Format 'HH:mm:ss'), $word, $r.Width, $r.Height, $r.Hash, $r.Path)
+                if (-not (Test-CDPaused -Marker $Paths.PausedMarker) -and -not (Test-ExcludedSource)) {
+                    $r = Convert-ClipboardImage
+                    if ($r) {
+                        $word = if ($r.Reused) { 'reused' } else { 'saved ' }
+                        Write-Host ("[{0}] {1} {2}x{3} {4} -> {5}" -f `
+                            (Get-Date -Format 'HH:mm:ss'), $word, $r.Width, $r.Height, $r.Hash, $r.Path)
+                    }
                 }
             }
             catch { Write-Warning $_.Exception.Message }
-
-            # Re-read: our own write bumped the sequence number. Swallow it here
-            # so the next iteration does not treat it as a fresh event.
-            $lastSeq = [ClipDual.Native]::GetClipboardSequenceNumber()
         }
 
         if ((Get-Date) -gt $sweepAt) { Remove-StaleSpool; $sweepAt = (Get-Date).AddHours(1) }
@@ -252,52 +332,60 @@ function Start-Watch {
 }
 
 function Show-Status {
-    $files   = @(Get-ChildItem -Path $SpoolDir -Filter 'clip-*.png' -File -ErrorAction SilentlyContinue)
+    $files   = @(Get-CDSpoolFile -SpoolDir $Paths.Spool)
     $totalKb = if ($files.Count -gt 0) { [math]::Round(($files | Measure-Object Length -Sum).Sum / 1KB, 1) } else { 0 }
-    $running = @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" |
-        Where-Object { $_.CommandLine -like '*ClipDual.ps1*watch*' })
 
     [pscustomobject]@{
-        Spool          = $SpoolDir
+        Spool          = $Paths.Spool
         Files          = $files.Count
         SizeKB         = $totalKb
         RetentionHours = $RetentionHours
-        Paused         = (Test-Path $PausedMarker)
-        WatcherRunning = ($running.Count -gt 0)
-        Excluded       = (Get-ExcludedProcess) -join ', '
+        Paused         = (Test-CDPaused -Marker $Paths.PausedMarker)
+        WatcherRunning = (@(Get-CDWatcher).Count -gt 0)
+        Excluded       = (Get-CDExcludedProcess -Extra $Exclude -ExcludeFile $Paths.ExcludeFile) -join ', '
     }
 }
 
 # --- entry point ---------------------------------------------------------
 
-New-Item -ItemType Directory -Path $SpoolDir -Force | Out-Null
+New-Item -ItemType Directory -Path $Paths.Spool -Force | Out-Null
 
 switch ($Verb) {
     'watch' { Start-Watch }
 
     'once' {
         Assert-Sta
+
+        # No exclusion check here: at paste time the foreground window is the
+        # host, not the application the image was copied from. See ADR-0002.
+        if (Test-CDPaused -Marker $Paths.PausedMarker) {
+            Write-Error 'ClipDual is paused. Run "resume" to restart conversion.' -ErrorAction Continue
+            exit $CD_ExitPaused
+        }
+
+        Remove-StaleSpool
+
         $r = Convert-ClipboardImage
         if ($r) { $r.Path }
         else {
             Write-Error 'No convertible image on clipboard.' -ErrorAction Continue
-            exit 1
+            exit $CD_ExitNoImage
         }
     }
 
     'purge' {
-        $existing = @(Get-ChildItem -Path $SpoolDir -Filter 'clip-*.png' -File -ErrorAction SilentlyContinue)
+        $existing = @(Get-CDSpoolFile -SpoolDir $Paths.Spool -IncludeTemp)
         $existing | Remove-Item -Force -ErrorAction SilentlyContinue
-        "Purged $($existing.Count) spooled file(s) from $SpoolDir"
+        "Purged $($existing.Count) spooled file(s) from $($Paths.Spool)"
     }
 
     'pause' {
-        New-Item -ItemType File -Path $PausedMarker -Force | Out-Null
+        Set-CDPaused -Marker $Paths.PausedMarker -Paused $true
         'ClipDual paused. Run "resume" to restart conversion.'
     }
 
     'resume' {
-        Remove-Item $PausedMarker -Force -ErrorAction SilentlyContinue
+        Set-CDPaused -Marker $Paths.PausedMarker -Paused $false
         'ClipDual resumed.'
     }
 

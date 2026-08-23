@@ -7,7 +7,7 @@ Copy an image. ClipDual writes it to disk and puts the file path on the clipboar
 ```
              ┌─ Bitmap / PNG ──────► browser, Slack, Word    (unchanged)
 clipboard ───┤
-             └─ text: C:\...\clip-a1b2.png ──► terminal, CLI tools
+             └─ text: C:\...\clip-3f2a9c1e….png ──► terminal, CLI tools
 ```
 
 ---
@@ -19,10 +19,10 @@ clipboard ───┤
 People screenshot password managers, `.env` files, cloud consoles, private messages. While ClipDual is running, all of it lands in `%LOCALAPPDATA%\clipdual\spool\`.
 
 - Files inherit your user profile's permissions. They are not encrypted, and they cannot be — the entire point is handing a *readable file path* to another program.
-- Files are deleted after 24 hours by default (`-RetentionHours`).
+- Files are deleted after 24 hours by default (`-RetentionHours`, or `RetentionHours` in `config.json`).
 - `.\ClipDual.ps1 purge` deletes them all immediately.
-- `.\ClipDual.ps1 pause` stops conversion without stopping the watcher.
-- Add apps you never want converted to `%LOCALAPPDATA%\clipdual\exclude.txt`, one process name per line.
+- `.\ClipDual.ps1 pause` stops conversion without stopping the watcher, and stays paused across reboots until you `resume`.
+- Add apps you never want converted to `%LOCALAPPDATA%\clipdual\exclude.txt`, one process name per line. **Exclusions apply to `watch` mode only** — see [ADR-0002](docs/adr/0002-no-foreground-gating.md).
 
 If that trade is not acceptable to you, do not install this.
 
@@ -58,6 +58,8 @@ cd clipdual
 
 That registers a hidden scheduled task so `watch` starts at every logon. Remove it with `.\Install.ps1 -Uninstall`.
 
+**Clone it somewhere only you can write** — under your user profile, not `C:\` or `C:\ProgramData`. The scheduled task runs the script from wherever you cloned it, so a directory other accounts can modify becomes code execution as you at every logon. `Install.ps1` checks and refuses rather than warning; see [ADR-0005](docs/adr/0005-refuse-to-install-from-a-writable-clone.md).
+
 Requires Windows PowerShell 5.1, which ships with Windows. Nothing to compile, nothing to download, no dependencies.
 
 > Cloning with `git` avoids the `RemoteSigned` execution-policy block. If you download a ZIP instead, run `Get-ChildItem -Recurse *.ps1 | Unblock-File` first.
@@ -72,6 +74,24 @@ Requires Windows PowerShell 5.1, which ships with Windows. Nothing to compile, n
 | `.\ClipDual.ps1 pause` | Suspend conversion; watcher keeps running |
 | `.\ClipDual.ps1 resume` | Resume conversion |
 | `.\ClipDual.ps1 purge` | Delete every spooled file now |
+
+`once` exits `0` on a conversion, `1` when the clipboard holds nothing convertible, and `2` when ClipDual is paused.
+
+### Configuration
+
+`SpoolDir`, `PollMs` and `RetentionHours` resolve in this order: an explicit parameter, then `%LOCALAPPDATA%\clipdual\config.json`, then the built-in default ([ADR-0006](docs/adr/0006-configuration-precedence.md)).
+
+```json
+{ "RetentionHours": 4, "PollMs": 250 }
+```
+
+`Install.ps1` accepts the same settings and bakes only what you pass into the scheduled task:
+
+```powershell
+.\Install.ps1 -RetentionHours 4
+```
+
+Exclusions live separately, in `exclude.txt`, because that file is re-read on every conversion — edit it and the running watcher picks it up with no restart.
 
 ### Which mode do I want?
 
@@ -99,7 +119,16 @@ Design decisions and their trade-offs are recorded in [`docs/adr/`](docs/adr/). 
 
 - **Format preference is not fully tested.** When both an image and text sit on the clipboard, each app picks which it wants. ClipDual registers image formats first so image-preferring apps keep winning, and text-only apps get the path — but Word, Slack and Discord have not been verified. If one of them pastes a path where you wanted a picture, add it to `exclude.txt` and please open an issue.
 - **ClipDual does not get the last word.** Another app can overwrite the clipboard after us. Hash dedupe makes that harmless rather than preventing it.
-- **`once` mode costs ~300–500ms**, almost all of it PowerShell startup. Noticeable as a hitch on a keybinding.
+- **`once` mode pays PowerShell's interpreter startup** on every keypress, which is noticeable as a hitch. The measurement and the trade are in [ADR-0003](docs/adr/0003-powershell-over-a-compiled-binary.md).
+- **Exclusion is best-effort in `watch`.** The foreground window is sampled as soon as a clipboard change is seen, but that is up to one poll interval after the copy. An unresolvable process is treated as excluded rather than allowed.
+
+## Development
+
+```powershell
+powershell.exe -STA -NoProfile -File tests\Run-Tests.ps1
+```
+
+The suite drives a real clipboard, so it overwrites whatever you had copied. It runs against an isolated spool under `%TEMP%`, and every other path derives from the spool, so your real pause marker, exclusions and config are untouched. Pause a running watcher first — two processes racing for the same clipboard will fight.
 
 ## License
 

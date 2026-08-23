@@ -25,6 +25,16 @@ AutoHotkey v2:
 clipboard. Restrict the hotkey with `#HotIf WinActive(...)` — a global Ctrl+V
 override affects every application on the machine.
 
+`once` exits `0` when it converted an image, `1` when the clipboard held nothing
+convertible, and `2` when ClipDual is paused. The binding above pastes
+regardless, which is usually what you want; read `RunWait`'s return value if you
+would rather branch on it.
+
+Exclusions do not apply in this mode. Conversion runs on your paste keypress, so
+the foreground window is the terminal rather than the application you copied
+from — see [ADR-0002](../adr/0002-no-foreground-gating.md). If you need
+exclusions, run `watch`.
+
 This is the approach existing tools take. It is offered here as an option rather
 than a requirement: the scheduled task in `Install.ps1` needs no third-party
 dependency.

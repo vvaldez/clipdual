@@ -25,29 +25,3 @@ back — ClipDual needs the ordinary text paste to deliver the path.
 
 Settings hot-reload on save. No restart.
 
-## Two unrelated annoyances worth fixing while you are here
-
-Neither is a ClipDual concern, but both bite the same people.
-
-**Shift+Enter should insert a newline, not submit.** Add to `actions`:
-
-```json
-{
-    "command": { "action": "sendInput", "input": "\u001b\r" },
-    "id": "User.sendInput.shiftEnterNewline"
-}
-```
-
-and bind it:
-
-```json
-{
-    "keys": "shift+enter",
-    "id": "User.sendInput.shiftEnterNewline"
-}
-```
-
-**Ctrl+C not copying a selection.** Set `"copyOnSelect": true` at the top level.
-Selecting then copies immediately, and `Ctrl+C` with no selection still sends
-SIGINT to the running program. If a full-screen program is capturing the mouse,
-hold Shift while dragging to select.

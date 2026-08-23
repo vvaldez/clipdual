@@ -5,7 +5,14 @@
 .DESCRIPTION
     Exercises conversion against a real clipboard, which means this test touches
     global machine state: it overwrites whatever you had copied. It runs against
-    an isolated spool directory so it never disturbs your real one.
+    an isolated spool directory so it never disturbs your real one, and because
+    every path derives from the spool, the pause marker, exclude.txt and
+    config.json are isolated with it.
+
+    The pure predicates -- exclusion, PNG validation -- are exercised directly
+    from ClipDual.Common.ps1 rather than through a subprocess. The one part of
+    exclusion that reads live machine state, Get-ForegroundProcessName, is not
+    tested: a harness cannot own the foreground window.
 
 .EXAMPLE
     powershell.exe -STA -NoProfile -File tests\Run-Tests.ps1
@@ -25,10 +32,14 @@ if ([System.Threading.Thread]::CurrentThread.GetApartmentState() -ne 'STA') {
     throw 'Run with: powershell.exe -STA -NoProfile -File tests\Run-Tests.ps1'
 }
 
+$RepoRoot = Split-Path -Parent $PSScriptRoot
+. (Join-Path $RepoRoot 'ClipDual.Common.ps1')
+
 $script:Pass = 0
 $script:Fail = 0
-$ClipDual = Join-Path (Split-Path -Parent $PSScriptRoot) 'ClipDual.ps1'
-$SENTINEL = 'ClipDual.Processed'
+$script:LastExit = 0
+$ClipDual = Join-Path $RepoRoot 'ClipDual.ps1'
+$Paths    = Get-CDPaths -SpoolDir $SpoolDir
 
 function Assert {
     param([string] $Name, [bool] $Condition, [string] $Detail = '')
@@ -68,31 +79,40 @@ function Set-TestClipboard {
 }
 
 function Invoke-ClipDual {
-    # Deliberately no 2>&1. In PowerShell 5.1 redirecting a native command's
-    # stderr wraps each line in a NativeCommandError record, which combines with
-    # ErrorActionPreference = Stop to kill the harness. `once` writing to stderr
-    # and exiting non-zero on an unconvertible clipboard is expected behaviour
-    # that several tests below assert on.
-    param([string] $Verb)
+    # The $ErrorActionPreference = 'Continue' swap below is LOAD-BEARING, and is
+    # what keeps this harness alive -- not the choice of redirect. In PS 5.1 ANY
+    # native-stderr redirect, 2>$null exactly as much as 2>&1, wraps each stderr
+    # line in a NativeCommandError record, which under 'Stop' terminates the
+    # caller. `once` writes to stderr by design for both the no-image and the
+    # paused case, and the assertions below depend on those runs completing.
+    param([Parameter(ValueFromRemainingArguments)][string[]] $Arguments)
 
     $previous = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     try {
         $out = & powershell.exe -STA -NoProfile -ExecutionPolicy Bypass `
-            -File $ClipDual $Verb -SpoolDir $SpoolDir 2>$null
+            -File $ClipDual @Arguments -SpoolDir $SpoolDir 2>$null
+        $script:LastExit = $LASTEXITCODE
         return ($out | Out-String).Trim()
     }
     finally { $ErrorActionPreference = $previous }
 }
 
 function Get-SpoolCount {
-    return @(Get-ChildItem -Path $SpoolDir -Filter 'clip-*.png' -File -ErrorAction SilentlyContinue).Count
+    return @(Get-CDSpoolFile -SpoolDir $SpoolDir).Count
+}
+
+function Remove-TestState {
+    Get-CDSpoolFile -SpoolDir $SpoolDir -IncludeTemp | Remove-Item -Force -ErrorAction SilentlyContinue
+    foreach ($path in @($Paths.PausedMarker, $Paths.ExcludeFile, $Paths.ConfigFile)) {
+        Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+    }
 }
 
 # --- setup ---------------------------------------------------------------
 
 New-Item -ItemType Directory -Path $SpoolDir -Force | Out-Null
-Get-ChildItem -Path $SpoolDir -Filter 'clip-*.png' -File -ErrorAction SilentlyContinue | Remove-Item -Force
+Remove-TestState
 
 Write-Host ''
 Write-Host "ClipDual tests   spool: $SpoolDir"
@@ -103,17 +123,21 @@ Write-Host ''
 Write-Host 'Conversion'
 $img = New-TestImage -Label 'alpha'
 Set-TestClipboard -Bitmap $img
-$path = Invoke-ClipDual -Verb 'once'
+$path = Invoke-ClipDual 'once'
 
 Assert 'once returns a path'        ($path -like '*clip-*.png') $path
 Assert 'spool file exists on disk'  (Test-Path $path)           $path
+Assert 'filename is a 32-hex content address' `
+    ((Split-Path -Leaf $path) -match '^clip-[0-9A-F]{32}\.png$') (Split-Path -Leaf $path)
+Assert 'no temp sidecar left behind' `
+    (@(Get-CDSpoolFile -SpoolDir $SpoolDir -IncludeTemp).Count -eq (Get-SpoolCount))
 
 $ido     = [System.Windows.Forms.Clipboard]::GetDataObject()
 $formats = $ido.GetFormats()
 
 Assert 'image survives conversion'  ($formats -contains 'Bitmap')            ($formats -join ', ')
 Assert 'text format added'          ($formats -contains 'UnicodeText')       ($formats -join ', ')
-Assert 'sentinel present'           ($formats -contains $SENTINEL)           ($formats -join ', ')
+Assert 'sentinel present'           ($formats -contains $CD_Sentinel)        ($formats -join ', ')
 Assert 'clipboard text is the path' ([System.Windows.Forms.Clipboard]::GetText() -eq $path)
 Assert 'image still readable'       ($null -ne [System.Windows.Forms.Clipboard]::GetImage())
 
@@ -122,7 +146,7 @@ Assert 'image still readable'       ($null -ne [System.Windows.Forms.Clipboard]:
 Write-Host ''
 Write-Host 'Idempotency'
 $before = Get-SpoolCount
-$second = Invoke-ClipDual -Verb 'once'
+$second = Invoke-ClipDual 'once'
 
 Assert 'second run is a no-op'   ($second -notlike '*clip-*.png') $second
 Assert 'no extra file spooled'   ((Get-SpoolCount) -eq $before)   "before=$before after=$(Get-SpoolCount)"
@@ -133,7 +157,7 @@ Write-Host ''
 Write-Host 'Dedupe across processes'
 $before = Get-SpoolCount
 Set-TestClipboard -Bitmap $img          # simulates re-assertion: sentinel wiped
-$again = Invoke-ClipDual -Verb 'once'
+$again = Invoke-ClipDual 'once'
 
 Assert 'same image resolves to same path' ($again -eq $path)           "first=$path again=$again"
 Assert 'no duplicate file written'        ((Get-SpoolCount) -eq $before) "before=$before after=$(Get-SpoolCount)"
@@ -145,7 +169,7 @@ Write-Host 'Distinct images'
 $before = Get-SpoolCount
 $img2 = New-TestImage -Label 'beta'
 Set-TestClipboard -Bitmap $img2
-$otherPath = Invoke-ClipDual -Verb 'once'
+$otherPath = Invoke-ClipDual 'once'
 
 Assert 'different image, different path' ($otherPath -ne $path)             "$otherPath vs $path"
 Assert 'one new file spooled'            ((Get-SpoolCount) -eq $before + 1) "before=$before after=$(Get-SpoolCount)"
@@ -157,22 +181,132 @@ Write-Host 'Non-image clipboard'
 $before = Get-SpoolCount
 [System.Windows.Forms.Clipboard]::SetText('just some text')
 Start-Sleep -Milliseconds 120
-$textRun = Invoke-ClipDual -Verb 'once'
+$textRun = Invoke-ClipDual 'once'
 
 Assert 'text clipboard is untouched' ([System.Windows.Forms.Clipboard]::GetText() -eq 'just some text')
 Assert 'nothing spooled for text'    ((Get-SpoolCount) -eq $before) $textRun
+Assert 'no-image exits with the no-image code' ($script:LastExit -eq $CD_ExitNoImage) "exit=$script:LastExit"
+
+# --- pause and resume ----------------------------------------------------
+
+Write-Host ''
+Write-Host 'Pause and resume'
+Set-TestClipboard -Bitmap (New-TestImage -Label 'gamma')
+$null = Invoke-ClipDual 'pause'
+
+Assert 'pause creates the marker' (Test-CDPaused -Marker $Paths.PausedMarker)
+
+$pausedStatus = Invoke-ClipDual 'status'
+Assert 'status reports paused' ($pausedStatus -match 'Paused\s*:\s*True') $pausedStatus
+
+$before = Get-SpoolCount
+$pausedRun = Invoke-ClipDual 'once'
+Assert 'paused once converts nothing'  ((Get-SpoolCount) -eq $before) $pausedRun
+Assert 'paused once exits with its own code, not the no-image code' `
+    ($script:LastExit -eq $CD_ExitPaused) "exit=$script:LastExit"
+
+$null = Invoke-ClipDual 'resume'
+Assert 'resume clears the marker' (-not (Test-CDPaused -Marker $Paths.PausedMarker))
+
+$resumedRun = Invoke-ClipDual 'once'
+Assert 'conversion works again after resume' ($resumedRun -like '*clip-*.png') $resumedRun
+
+# --- retention -----------------------------------------------------------
+
+Write-Host ''
+Write-Host 'Retention'
+$stale = Join-Path $SpoolDir ('clip-' + ('A' * $CD_HashChars) + '.png')
+Set-Content -LiteralPath $stale -Value 'stale' -Encoding UTF8
+(Get-Item -LiteralPath $stale).LastWriteTime = (Get-Date).AddHours(-48)
+
+$staleTemp = Join-Path $SpoolDir ('clip-' + ('B' * $CD_HashChars) + '.png.9999.tmp')
+Set-Content -LiteralPath $staleTemp -Value 'abandoned' -Encoding UTF8
+(Get-Item -LiteralPath $staleTemp).LastWriteTime = (Get-Date).AddHours(-48)
+
+$fresh = Join-Path $SpoolDir ('clip-' + ('C' * $CD_HashChars) + '.png')
+Set-Content -LiteralPath $fresh -Value 'fresh' -Encoding UTF8
+
+[System.Windows.Forms.Clipboard]::SetText('sweep please')
+Start-Sleep -Milliseconds 120
+$null = Invoke-ClipDual 'once'
+
+Assert 'once sweeps a stale spool file'   (-not (Test-Path -LiteralPath $stale))
+Assert 'once sweeps an abandoned temp'    (-not (Test-Path -LiteralPath $staleTemp))
+Assert 'once leaves a fresh file alone'   (Test-Path -LiteralPath $fresh)
+
+# --- configuration precedence --------------------------------------------
+
+Write-Host ''
+Write-Host 'Configuration'
+Set-Content -LiteralPath $Paths.ConfigFile -Value '{ "RetentionHours": 7 }' -Encoding UTF8
+
+$configStatus = Invoke-ClipDual 'status'
+Assert 'config.json overrides the default' ($configStatus -match 'RetentionHours\s*:\s*7') $configStatus
+
+$overrideStatus = Invoke-ClipDual 'status' '-RetentionHours' '3'
+Assert 'an explicit parameter beats config.json' ($overrideStatus -match 'RetentionHours\s*:\s*3') $overrideStatus
+
+Set-Content -LiteralPath $Paths.ConfigFile -Value 'not json at all' -Encoding UTF8
+$brokenStatus = Invoke-ClipDual 'status'
+Assert 'a malformed config falls back to the default, it does not throw' `
+    ($brokenStatus -match ('RetentionHours\s*:\s*' + $CD_Defaults.RetentionHours)) $brokenStatus
+
+Remove-Item -LiteralPath $Paths.ConfigFile -Force -ErrorAction SilentlyContinue
+
+# --- exclusion (pure parts) ----------------------------------------------
+
+Write-Host ''
+Write-Host 'Exclusion'
+Set-Content -LiteralPath $Paths.ExcludeFile -Encoding UTF8 -Value @(
+    '# a comment',
+    'photoshop.exe',
+    '   mspaint   ',
+    ''
+)
+$excluded = Get-CDExcludedProcess -Extra @('slack') -ExcludeFile $Paths.ExcludeFile
+
+Assert 'exclude.txt entries are read'   ($excluded -contains 'photoshop') ($excluded -join ', ')
+Assert '.exe is stripped'               ($excluded -notcontains 'photoshop.exe') ($excluded -join ', ')
+Assert 'whitespace is trimmed'          ($excluded -contains 'mspaint')   ($excluded -join ', ')
+Assert 'comments and blanks are ignored' ($excluded.Count -eq 3)          ($excluded -join ', ')
+Assert '-Exclude is merged in'          ($excluded -contains 'slack')     ($excluded -join ', ')
+
+Assert 'an excluded process is excluded'     (Test-CDExcluded -Name 'photoshop' -Excluded $excluded)
+Assert 'an unlisted process is not excluded' (-not (Test-CDExcluded -Name 'chrome' -Excluded $excluded))
+Assert 'an unresolvable process fails CLOSED when exclusions exist' `
+    (Test-CDExcluded -Name $null -Excluded $excluded)
+Assert 'an unresolvable process fails OPEN when no exclusions exist' `
+    (-not (Test-CDExcluded -Name $null -Excluded @()))
+
+Remove-Item -LiteralPath $Paths.ExcludeFile -Force -ErrorAction SilentlyContinue
+
+# --- foreign PNG validation ----------------------------------------------
+
+Write-Host ''
+Write-Host 'PNG validation'
+$realPng = [byte[]] @(0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x01)
+
+Assert 'a PNG signature is accepted'     (Test-CDPngSignature -Bytes $realPng)
+Assert 'arbitrary bytes are rejected'    (-not (Test-CDPngSignature -Bytes ([byte[]] @(1, 2, 3, 4, 5, 6, 7, 8))))
+Assert 'a truncated stream is rejected'  (-not (Test-CDPngSignature -Bytes ([byte[]] @(0x89, 0x50))))
+Assert 'no bytes at all are rejected'    (-not (Test-CDPngSignature -Bytes ([byte[]] @())))
 
 # --- purge ---------------------------------------------------------------
 
 Write-Host ''
 Write-Host 'Purge'
-$null = Invoke-ClipDual -Verb 'purge'
+Set-Content -LiteralPath (Join-Path $SpoolDir ('clip-' + ('D' * $CD_HashChars) + '.png.1234.tmp')) -Value 'orphan' -Encoding UTF8
+$null = Invoke-ClipDual 'purge'
+
 Assert 'purge empties the spool' ((Get-SpoolCount) -eq 0) "remaining=$(Get-SpoolCount)"
+Assert 'purge takes temp sidecars too' `
+    (@(Get-CDSpoolFile -SpoolDir $SpoolDir -IncludeTemp).Count -eq 0)
 
 # --- report --------------------------------------------------------------
 
 $img.Dispose()
 $img2.Dispose()
+Remove-TestState
 
 Write-Host ''
 Write-Host ("{0} passed, {1} failed" -f $script:Pass, $script:Fail) `

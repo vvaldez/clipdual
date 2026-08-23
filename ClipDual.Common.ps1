@@ -1,0 +1,240 @@
+﻿<#
+.SYNOPSIS
+    Facts shared between ClipDual.ps1, Install.ps1 and the test harness.
+
+.DESCRIPTION
+    One home per fact. Every constant, path derivation and predicate that more
+    than one script needs lives here, so a change to any of them is a change to
+    exactly one line.
+
+    Dot-source it:
+        . (Join-Path $PSScriptRoot 'ClipDual.Common.ps1')
+
+    Nothing here touches the clipboard or the foreground window. The pure
+    predicates -- exclusion, PNG validation, setting precedence -- are here
+    precisely so the tests can exercise them without a real clipboard.
+#>
+
+Set-StrictMode -Version Latest
+
+# Private clipboard format marking a payload as one ClipDual published. Its
+# presence means "already converted"; see ADR-0001.
+$CD_Sentinel = 'ClipDual.Processed'
+
+# Spool file naming. A conversion writes clip-<hash>.png.<pid>.tmp first and
+# moves it into place, so a kill mid-write can never leave a truncated file
+# under a content address that would then be reused forever. The temp pattern
+# deliberately does not match the png pattern.
+$CD_SpoolGlob = 'clip-*.png'
+$CD_TempGlob  = 'clip-*.tmp'
+
+# Characters of SHA-256 hex used as the content address. 32 hex = 128 bits,
+# which puts collision out of reach while keeping the path short enough to
+# paste into a prompt without wrapping. See ADR-0004.
+$CD_HashChars = 32
+
+# A PNG stream on the clipboard comes from another application and is not
+# trusted: it is checked against this signature and this ceiling before its
+# bytes are hashed or written.
+$CD_PngSignature  = [byte[]] @(0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A)
+$CD_MaxImageBytes = 256MB
+
+# Exit codes for `once`, so a host keybinding can tell the cases apart.
+$CD_ExitNoImage = 1
+$CD_ExitPaused  = 2
+
+# The one home for every default. ClipDual.ps1 declares its parameters without
+# defaults and resolves them through Resolve-CDSetting, so these values are
+# never written twice. See ADR-0006.
+$CD_Defaults = @{
+    SpoolDir       = (Join-Path $env:LOCALAPPDATA 'clipdual\spool')
+    PollMs         = 300
+    RetentionHours = 24
+}
+
+function Get-CDPaths {
+    <#
+    .SYNOPSIS
+        Every path ClipDual uses, derived from the spool directory.
+    .DESCRIPTION
+        The root is the spool's parent rather than a fixed location, which is
+        what lets the tests point -SpoolDir at a temp directory and get an
+        isolated marker, exclusion list and config file along with it.
+    #>
+    param([Parameter(Mandatory)][string] $SpoolDir)
+
+    $root = Split-Path -Parent $SpoolDir
+
+    return [pscustomobject]@{
+        Spool        = $SpoolDir
+        Root         = $root
+        PausedMarker = Join-Path $root 'paused'
+        ExcludeFile  = Join-Path $root 'exclude.txt'
+        ConfigFile   = Join-Path $root 'config.json'
+    }
+}
+
+function Get-CDConfig {
+    <#
+    .SYNOPSIS
+        Read config.json into a hashtable. Absent or malformed yields empty.
+    .DESCRIPTION
+        A broken config must not take the watcher down: it warns and falls back
+        to defaults, which is the same posture exclude.txt takes toward a line
+        it cannot use.
+    #>
+    param([Parameter(Mandatory)][string] $Path)
+
+    $config = @{}
+    if (-not (Test-Path -LiteralPath $Path)) { return $config }
+
+    try {
+        $raw = Get-Content -LiteralPath $Path -Raw -Encoding UTF8
+        if (-not $raw.Trim()) { return $config }
+
+        $parsed = $raw | ConvertFrom-Json
+        foreach ($property in $parsed.PSObject.Properties) {
+            $config[$property.Name] = $property.Value
+        }
+    }
+    catch {
+        Write-Warning "Ignoring unreadable config at ${Path}: $($_.Exception.Message)"
+        return @{}
+    }
+
+    return $config
+}
+
+function Resolve-CDSetting {
+    <#
+    .SYNOPSIS
+        Apply the precedence rule: explicit parameter, then config.json, then
+        the default. See ADR-0006.
+    .DESCRIPTION
+        Bound is $PSBoundParameters from the caller. A parameter the user did
+        not type is absent from it, which is the only reliable way to tell
+        "-RetentionHours 24" apart from the default happening to be 24.
+    #>
+    param(
+        [Parameter(Mandatory)][string]    $Name,
+        [Parameter(Mandatory)][hashtable] $Bound,
+        [hashtable] $Config = @{},
+        $Value
+    )
+
+    if ($Bound.ContainsKey($Name))  { return $Value }
+    if ($Config.ContainsKey($Name)) { return $Config[$Name] }
+    return $CD_Defaults[$Name]
+}
+
+function Get-CDSpoolFile {
+    <#
+    .SYNOPSIS
+        Every file the spool owns. IncludeTemp adds the sidecars a killed write
+        can leave behind, which the retention sweep and purge must also clear.
+    #>
+    param(
+        [Parameter(Mandatory)][string] $SpoolDir,
+        [switch] $IncludeTemp
+    )
+
+    $patterns = @($CD_SpoolGlob)
+    if ($IncludeTemp) { $patterns += $CD_TempGlob }
+
+    foreach ($pattern in $patterns) {
+        Get-ChildItem -Path $SpoolDir -Filter $pattern -File -ErrorAction SilentlyContinue
+    }
+}
+
+function Get-CDWatcher {
+    <#
+    .SYNOPSIS
+        The running watcher processes, if any.
+    #>
+    return @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { $_.CommandLine -like '*ClipDual.ps1*watch*' })
+}
+
+function Test-CDPaused {
+    param([Parameter(Mandatory)][string] $Marker)
+    return (Test-Path -LiteralPath $Marker)
+}
+
+function Set-CDPaused {
+    <#
+    .SYNOPSIS
+        Create or clear the pause marker. Pause deliberately survives a reboot.
+    #>
+    param(
+        [Parameter(Mandatory)][string] $Marker,
+        [Parameter(Mandatory)][bool]   $Paused
+    )
+
+    if ($Paused) {
+        New-Item -ItemType File -Path $Marker -Force | Out-Null
+    }
+    else {
+        Remove-Item -LiteralPath $Marker -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Get-CDExcludedProcess {
+    <#
+    .SYNOPSIS
+        Process names never to convert from, from -Exclude and exclude.txt.
+    .DESCRIPTION
+        The file is read on every call so an edit takes effect with no watcher
+        restart. Blank lines and # comments are ignored; a trailing .exe is
+        stripped so both spellings work.
+    #>
+    param(
+        [string[]] $Extra = @(),
+        [string]   $ExcludeFile
+    )
+
+    $names = @($Extra)
+
+    if ($ExcludeFile -and (Test-Path -LiteralPath $ExcludeFile)) {
+        $names += Get-Content -LiteralPath $ExcludeFile -Encoding UTF8 |
+            ForEach-Object { $_.Trim() } |
+            Where-Object { $_ -and -not $_.StartsWith('#') }
+    }
+
+    return @($names | ForEach-Object { $_ -replace '\.exe$', '' })
+}
+
+function Test-CDExcluded {
+    <#
+    .SYNOPSIS
+        Should a copy from this process be left alone?
+    .DESCRIPTION
+        Fails CLOSED: an empty Name means the foreground process could not be
+        resolved, and with an exclusion list configured the safe reading of
+        "unknown" is "excluded". A user who configured no exclusions never
+        reaches that branch, so a resolve failure cannot cost them a paste.
+    #>
+    param(
+        [string]   $Name,
+        [string[]] $Excluded
+    )
+
+    if (-not $Excluded) { return $false }
+    if (-not $Name)     { return $true }
+    return ($Excluded -contains $Name)
+}
+
+function Test-CDPngSignature {
+    <#
+    .SYNOPSIS
+        Do these bytes actually begin a PNG?
+    #>
+    param([byte[]] $Bytes)
+
+    if ($null -eq $Bytes -or $Bytes.Length -lt $CD_PngSignature.Length) { return $false }
+
+    for ($i = 0; $i -lt $CD_PngSignature.Length; $i++) {
+        if ($Bytes[$i] -ne $CD_PngSignature[$i]) { return $false }
+    }
+
+    return $true
+}

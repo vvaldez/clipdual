@@ -53,6 +53,17 @@ Whether ClipDual runs resident (`watch`) or converts once and exits (`once`). A
 property of the **Host**, not a user preference.
 _Avoid_: setting, option
 
+**Exclusion**:
+An application whose copies must never become a **Conversion**, named by the
+user. Meaningful only while the copy and the **Conversion** are close in time,
+which is a property of the **Mode**.
+_Avoid_: blocklist, ignore list, filter
+
+**Paused**:
+The state in which ClipDual observes the clipboard but performs no
+**Conversion**. Outlives the process that entered it.
+_Avoid_: disabled, stopped, off
+
 ### Storage
 
 **Spool**:
@@ -64,3 +75,8 @@ _Avoid_: cache, temp dir, store
 One PNG in the **Spool**, named from a hash of its own bytes so identical images
 collapse to a single file.
 _Avoid_: temp file, capture, snapshot
+
+**Retention sweep**:
+Deleting **Spool files** that have gone unused for longer than the configured
+window. The only thing that bounds how long a copied image survives on disk.
+_Avoid_: cleanup, eviction, garbage collection
