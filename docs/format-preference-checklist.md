@@ -103,6 +103,10 @@ clipboard is stale or the watcher is not running — fix that before trusting ro
 
 ## Reporting
 
-Open an issue with the filled-in tables, plus your Windows build
-(`winver`) and each application's version. Results for row 1, 2 or 3 let the
-README's known-issues entry be replaced with fact.
+Use the [**Format preference result**](https://github.com/vvaldez/clipdual/issues/new?template=format-preference.yml)
+issue template — it asks for the version, the paste target, the result and the
+control rows, which is what makes two people's answers comparable. One issue per
+application; they get closed individually.
+
+Results for rows 1, 2 and 3 are the ones that let the README's known-issues
+entry be replaced with fact.

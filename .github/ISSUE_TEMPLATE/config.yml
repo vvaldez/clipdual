@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: How the format choice actually works
+    url: https://github.com/vvaldez/clipdual/blob/main/docs/adr/0001-add-a-format-never-replace-the-image.md
+    about: ClipDual adds a format, it never replaces the image. Which one an app pastes is the app's decision.
+  - name: Contributing, and the PowerShell 5.1 traps
+    url: https://github.com/vvaldez/clipdual/blob/main/CONTRIBUTING.md
+    about: Read before opening a pull request. The BOM rule will bite you otherwise.

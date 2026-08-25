@@ -1,0 +1,70 @@
+name: Bug report
+description: Something ClipDual does that it should not, or fails to do.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        If an application pasted a path where you wanted a picture, that is not
+        a bug - it is the application's choice, and ClipDual cannot override it.
+        Use the **Format preference result** template instead, and add the app to
+        `exclude.txt` in the meantime.
+
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, what you got instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: status
+    attributes:
+      label: Output of .\ClipDual.ps1 status
+      render: text
+    validations:
+      required: true
+
+  - type: textarea
+    id: error
+    attributes:
+      label: Error output
+      description: Paste it verbatim, including the line numbers. If the watcher is the problem, run it in the foreground to see them - powershell.exe -STA -NoProfile -File .\ClipDual.ps1 watch
+      render: text
+
+  - type: dropdown
+    id: install
+    attributes:
+      label: How you run it
+      options:
+        - Scheduled task from Install.ps1
+        - watch, run by hand
+        - once, from a keybinding or AutoHotkey
+        - Other
+    validations:
+      required: true
+
+  - type: input
+    id: windows
+    attributes:
+      label: Windows build
+      description: Run winver.
+    validations:
+      required: true
+
+  - type: input
+    id: commit
+    attributes:
+      label: ClipDual commit
+      description: Output of git rev-parse --short HEAD
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before filing
+      options:
+        - label: I ran tests\Test-Standards.ps1 and it passed
+        - label: I ran the full suite with the watcher paused, and said in "What happened" whether it passed

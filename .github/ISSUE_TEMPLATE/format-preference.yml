@@ -1,0 +1,94 @@
+name: Format preference result
+description: Report which format an application picked when both an image and a path were on the clipboard.
+title: "Format preference: <application>"
+labels: ["format-preference"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks - these results are the only way the README's known-issues entry
+        gets replaced with fact.
+
+        Follow [the checklist](https://github.com/vvaldez/clipdual/blob/main/docs/format-preference-checklist.md)
+        first. In particular, **re-copy the image before every test**: a stale
+        clipboard is the most common way this test produces a wrong answer, and
+        rows 6, 7 and 8 of the checklist are the controls that catch it.
+
+        One issue per application, please. Easier to close individually.
+
+  - type: input
+    id: application
+    attributes:
+      label: Application and version
+      description: Desktop or web, and the exact version. Word desktop and Word online behave differently.
+      placeholder: Slack desktop 4.38.121
+    validations:
+      required: true
+
+  - type: dropdown
+    id: result
+    attributes:
+      label: What appeared on Ctrl+V
+      options:
+        - IMAGE - a picture appeared, or an image attachment was staged
+        - PATH - a C:\Users\...\clip-....png string appeared as text
+        - BOTH - an attachment and the path text
+        - NOTHING - no visible effect
+    validations:
+      required: true
+
+  - type: input
+    id: target
+    attributes:
+      label: Where you pasted
+      placeholder: The message composer, in a DM to myself
+    validations:
+      required: true
+
+  - type: dropdown
+    id: expected
+    attributes:
+      label: Was that what you wanted?
+      options:
+        - Yes - working as designed
+        - No - I wanted the picture and got the path
+        - No - I wanted the path and got the picture
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: controls
+    attributes:
+      label: Controls
+      description: These confirm the clipboard was live when you tested. Without them the result above cannot be trusted.
+      options:
+        - label: Notepad gave PATH
+        - label: Paint gave IMAGE
+        - label: I re-copied the image immediately before this test
+
+  - type: textarea
+    id: status
+    attributes:
+      label: Output of .\ClipDual.ps1 status
+      description: Run it right after the test. WatcherRunning must be True and Paused must be False.
+      render: text
+    validations:
+      required: true
+
+  - type: input
+    id: windows
+    attributes:
+      label: Windows build
+      description: Run winver.
+      placeholder: 11 24H2, build 26100.2314
+    validations:
+      required: true
+
+  - type: input
+    id: commit
+    attributes:
+      label: ClipDual commit
+      description: Output of git rev-parse --short HEAD
+      placeholder: efcc6c5
+    validations:
+      required: true
